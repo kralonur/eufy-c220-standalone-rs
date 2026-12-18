@@ -84,6 +84,7 @@
           cargo-bloat
           cargo-machete
           cargo-binutils
+          cargo-deny # advisories, licences and sources; deny.toml
         ];
 
       pkgsFor =

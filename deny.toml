@@ -1,0 +1,34 @@
+# cargo-deny policy, run by native/check.sh: known advisories, licences and
+# crate sources for everything that can end up on the camera or in a host test.
+
+[graph]
+targets = ["armv7-unknown-linux-musleabihf", "x86_64-unknown-linux-gnu"]
+
+[advisories]
+# Unmaintained notices only for direct dependencies: pin-utils (via rtp, a test
+# dependency) and rustls-pemfile (via rumqttc) have no action available here.
+unmaintained = "workspace"
+ignore = [
+    # rumqttc 0.25.1 depends on rustls-webpki 0.102.8 only for the
+    # `TlsError::WebPki(webpki::Error)` variant; it calls no verification or CRL
+    # code there. MQTT certificates are verified by rustls through its own
+    # rustls-webpki 0.103.16, which carries the fixes. Drop these once rumqttc
+    # moves off 0.102.
+    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 is only an error type in rumqttc" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 is only an error type in rumqttc" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 is only an error type in rumqttc" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 is only an error type in rumqttc" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 is only an error type in rumqttc" },
+]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+
+[bans]
+# Duplicates come from rumqttc and rtsp-runtime pinning older crypto and rand
+# majors; they are visible in the size budget, not a policy failure.
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

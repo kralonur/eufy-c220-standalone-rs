@@ -44,6 +44,19 @@ check "cargo fmt" cargo fmt --all -- --check
 
 step "lints"
 check "cargo clippy" cargo clippy --workspace --all-targets -- -D warnings
+# The vendor bindings only compile for ARM with the hardware feature, so the host
+# run above never sees them. The binary is linted in release because its no_std
+# panic handler needs panic=abort.
+check "cargo clippy (engine, $TARGET hardware)" cargo clippy -p c220-media-engine \
+    --target "$TARGET" --release --lib --bins --examples --features hardware -- -D warnings
+
+step "dependencies"
+if command -v cargo-deny >/dev/null 2>&1; then
+    check "cargo deny" cargo deny --log-level error check
+else
+    printf 'cargo deny: FAILED (not installed; nix develop provides it)\n'
+    failed=$((failed + 1))
+fi
 
 step "tests"
 check "cargo test" cargo test --workspace

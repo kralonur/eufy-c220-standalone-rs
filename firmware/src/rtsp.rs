@@ -1738,6 +1738,45 @@ mod tests {
     use std::sync::Mutex as TestMutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+    fn setup_request(transport: Option<&str>) -> Request<Vec<u8>> {
+        let mut builder = Request::builder(Method::Setup, Version::V1_0).header(headers::CSEQ, "2");
+        if let Some(transport) = transport {
+            builder = builder.header(headers::TRANSPORT, transport);
+        }
+        builder.build(Vec::new())
+    }
+
+    #[test]
+    fn setup_accepts_only_tcp_interleaved_channel_pairs() {
+        assert_eq!(
+            parse_setup_transport(&setup_request(Some("RTP/AVP/TCP;unicast;interleaved=0-1"))),
+            Ok((0, "RTP/AVP/TCP;unicast;interleaved=0-1".to_string()))
+        );
+        // The reply is rebuilt rather than echoing client parameters.
+        assert_eq!(
+            parse_setup_transport(&setup_request(Some(
+                "RTP/AVP/TCP;unicast;interleaved=4-5;mode=play;ssrc=1234ABCD"
+            ))),
+            Ok((4, "RTP/AVP/TCP;unicast;interleaved=4-5".to_string()))
+        );
+        for transport in [
+            None,
+            Some(""),
+            Some("garbage"),
+            Some("RTP/AVP;unicast;client_port=5000-5001"),
+            Some("RTP/AVP/UDP;unicast;interleaved=0-1"),
+            Some("RTP/AVP/TCP;unicast"),
+            Some("RTP/AVP/TCP;unicast;interleaved=0-2"),
+            Some("RTP/AVP/TCP;unicast;interleaved=1-0"),
+            Some("RTP/AVP/TCP;unicast;interleaved=255-0"),
+        ] {
+            assert!(
+                parse_setup_transport(&setup_request(transport)).is_err(),
+                "accepted {transport:?}"
+            );
+        }
+    }
+
     fn h264_parameter_frame() -> Vec<u8> {
         [
             vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f],

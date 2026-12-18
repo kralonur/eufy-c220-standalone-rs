@@ -683,6 +683,33 @@ mod tests {
         assert!(parse_digest_header("Digest username=one, username=two").is_none());
         assert!(parse_digest_header("Digest username=\"unterminated").is_none());
         assert!(parse_digest_header("Digest username=one trailing").is_none());
+        // Keys are case-insensitive, so differently cased duplicates are still duplicates.
+        assert!(parse_digest_header("Digest USERNAME=one, Username=two").is_none());
+        // Escapes are refused rather than interpreted.
+        assert!(parse_digest_header(r#"Digest username="a\"b""#).is_none());
+        assert!(parse_digest_header("Digest =value").is_none());
+        assert!(parse_digest_header("Digest username").is_none());
+        assert!(parse_digest_header("Digest username=").is_none());
+        assert!(parse_digest_header("Digest  ").is_none());
+        assert!(parse_digest_header("Basic dXNlcjpwYXNz").is_none());
+        assert!(parse_digest_header("").is_none());
+        let fields = parse_digest_header("digest Username=a,,  realm=\"r, with comma\"")
+            .expect("valid header");
+        assert_eq!(fields.get("username").map(String::as_str), Some("a"));
+        assert_eq!(
+            fields.get("realm").map(String::as_str),
+            Some("r, with comma")
+        );
+    }
+
+    #[test]
+    fn every_prefix_of_a_header_parses_without_panicking() {
+        let header = "Digest username=\"ü\", realm=\"r\", nonce=\"n\", uri=\"/a,b\", \
+                      qop=auth, nc=00000001, cnonce=\"c\", response=\"x\"";
+        for (end, _) in header.char_indices() {
+            let _ = parse_digest_header(&header[..end]);
+            let _ = parse_nonce_count(&header[..end]);
+        }
     }
 
     // Even an authenticated client must not retain oversized header fields in

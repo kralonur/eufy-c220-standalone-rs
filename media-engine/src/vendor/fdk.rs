@@ -71,6 +71,8 @@ pub struct Decoder {
 impl Decoder {
     /// Open an ADTS decoder with a single layer.
     pub fn open() -> Result<Self, Error> {
+        // SAFETY: plain FFI constructor taking integers only; the returned handle
+        // is checked for null before use.
         let handle = unsafe { aacDecoder_Open(TRANSPORT_ADTS, 1) };
         if handle.is_null() {
             return Err(Error::from_vendor_status(libc::ENOMEM));
@@ -97,6 +99,11 @@ impl Decoder {
         // single-element form is what the reference engine passes too.
         let mut buffer = access_unit.as_ptr() as *mut u8;
         let mut valid = size;
+        // SAFETY: `self.handle` is the live decoder from `open`; `buffer` points
+        // at `access_unit`, which is borrowed for the call and holds at least
+        // `size` (= `bytes_valid` <= len) bytes. FDK only reads the input and
+        // copies it into its own bit buffer, so the const-to-mut cast is never
+        // written through. `size`/`valid` are single-element locals as required.
         super::check(unsafe { aacDecoder_Fill(self.handle, &mut buffer, &size, &mut valid) })?;
         Ok(valid as usize)
     }
@@ -106,6 +113,8 @@ impl Decoder {
         let Ok(size) = i32::try_from(pcm.len()) else {
             return Err(Error::from_errno(libc::EINVAL));
         };
+        // SAFETY: `self.handle` is the live decoder; `pcm` is an exclusively
+        // borrowed buffer of exactly `size` samples, which bounds FDK's writes.
         let status = unsafe { aacDecoder_DecodeFrame(self.handle, pcm.as_mut_ptr(), size, 0) };
         match status {
             DECODER_OK => Ok(Decoded::Frame),
@@ -116,6 +125,7 @@ impl Decoder {
 
     /// The format of the last decoded frame.
     pub fn stream_info(&self) -> Option<StreamInfo> {
+        // SAFETY: `self.handle` is the live decoder from `open`, not yet closed.
         let pointer = unsafe { aacDecoder_GetStreamInfo(self.handle) };
         if pointer.is_null() {
             return None;
@@ -128,6 +138,8 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
+        // SAFETY: `self.handle` is the non-null decoder from `open`, closed exactly
+        // once here; no `StreamInfo` pointer escapes (it is copied out by value).
         unsafe { aacDecoder_Close(self.handle) };
     }
 }

@@ -41,6 +41,8 @@ impl Error {
     /// Capture the current `errno`.
     pub(crate) fn last() -> Self {
         Self {
+            // SAFETY: `__errno_location` always returns a valid, aligned pointer
+            // to the calling thread's `errno`, read here on that same thread.
             cause: Cause::Errno(unsafe { *libc::__errno_location() }),
         }
     }
@@ -82,9 +84,11 @@ impl Error {
     /// The message for this failure, for diagnostics.
     pub fn message(self) -> &'static str {
         match self.cause {
-            // `strerror` returns a pointer to a static buffer; it is not
-            // reentrant, which is fine because this is only read to format a log
-            // line.
+            // SAFETY: `strerror` returns null or a NUL-terminated string in libc's
+            // static storage, checked for null before `CStr::from_ptr`. It is not
+            // reentrant: for an unknown errno some libcs format into one shared
+            // buffer that a later call may overwrite, so the `'static` borrow is
+            // only reliable for known errnos. Acceptable for log lines only.
             Cause::Errno(errno) => unsafe {
                 let text = libc::strerror(errno);
                 if text.is_null() {
@@ -174,6 +178,8 @@ pub fn log(arguments: fmt::Arguments<'_>) {
     let _ = fmt::Write::write_str(&mut line, "\n");
     let mut remaining = &line.bytes[..line.len.min(LOG_LINE_LEN)];
     while !remaining.is_empty() {
+        // SAFETY: `remaining` is a live, initialized slice of `line.bytes`, so the
+        // pointer is valid for reads of `remaining.len()` bytes during the call.
         let written = unsafe {
             libc::write(
                 libc::STDERR_FILENO,
@@ -202,10 +208,13 @@ pub(crate) use media_log;
 /// `usleep` takes an unsigned integer, so no structure crosses the boundary and
 /// the reference engine's sleeps map over directly.
 pub fn sleep_us(microseconds: u32) {
+    // SAFETY: `usleep` takes a plain integer and touches no Rust memory.
     unsafe { libc::usleep(microseconds) };
 }
 
 /// Terminate immediately, without running destructors.
 pub fn exit(code: c_int) -> ! {
+    // SAFETY: `_exit` takes an integer and never returns; skipping destructors and
+    // atexit handlers is the documented intent and leaves no memory unsound.
     unsafe { libc::_exit(code) }
 }

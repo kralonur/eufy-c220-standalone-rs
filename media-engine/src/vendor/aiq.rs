@@ -121,6 +121,9 @@ pub const FACTORY_TUNING: SmartIrConfig = SmartIrConfig {
 /// Read the sensor entity name AIQ expects for its first metadata index.
 pub fn sensor_name() -> Result<alloc::ffi::CString, Error> {
     let mut meta = [0_u8; STATIC_META_LEN];
+    // SAFETY: `meta` is a live, writable 4096-byte stack buffer, the size the
+    // reference engine passes for the library's static-info structure, and it
+    // outlives the call; the library keeps no reference to it afterwards.
     super::check(unsafe {
         rk_aiq_uapi2_sysctl_enumStaticMetas(0, meta.as_mut_ptr() as *mut c_void)
     })?;
@@ -148,6 +151,9 @@ impl Aiq {
     /// Open the tuning context for a sensor, reading its calibration from
     /// `iq_directory`.
     pub fn open(sensor: &core::ffi::CStr, iq_directory: &core::ffi::CStr) -> Result<Self, Error> {
+        // SAFETY: both names are NUL-terminated `CStr`s borrowed for the whole
+        // call; null error and metadata callbacks are accepted by the library and
+        // mean "no callback". The returned handle is checked for null below.
         let context = unsafe {
             rk_aiq_uapi2_sysctl_init(
                 sensor.as_ptr(),
@@ -167,11 +173,15 @@ impl Aiq {
 
     /// Configure the pipeline for a capture resolution.
     pub fn prepare(&mut self, width: u32, height: u32, mode: c_int) -> Result<(), Error> {
+        // SAFETY: `self.context` is the non-null handle from `init`, valid until
+        // `Drop` deinitialises it; `&mut self` rules out concurrent calls.
         super::check(unsafe { rk_aiq_uapi2_sysctl_prepare(self.context, width, height, mode) })
     }
 
     /// Start the ISP and its 3A loops.
     pub fn start(&mut self) -> Result<(), Error> {
+        // SAFETY: `self.context` is the non-null handle from `init`, valid until
+        // `Drop` deinitialises it; `&mut self` rules out concurrent calls.
         super::check(unsafe { rk_aiq_uapi2_sysctl_start(self.context) })?;
         self.started = true;
         Ok(())
@@ -183,6 +193,9 @@ impl Aiq {
         main_scene: &core::ffi::CStr,
         sub_scene: &core::ffi::CStr,
     ) -> Result<(), Error> {
+        // SAFETY: `self.context` is the live handle from `init` (not deinitialised
+        // until `Drop`), and both scene names are NUL-terminated `CStr`s borrowed
+        // for the duration of the call.
         super::check(unsafe {
             rk_aiq_uapi2_sysctl_switch_scene(self.context, main_scene.as_ptr(), sub_scene.as_ptr())
         })
@@ -194,6 +207,8 @@ impl Aiq {
     /// reference engine treats as "nothing to decide this second".
     pub fn statistics(&self, timeout_ms: c_int) -> Result<Option<Statistics<'_>>, Error> {
         let mut pointer: *mut c_void = ptr::null_mut();
+        // SAFETY: `self.context` is the live handle from `init`, and `pointer` is
+        // a valid local out-parameter the library writes the block address into.
         let status =
             unsafe { rk_aiq_uapi2_sysctl_get3AStatsBlk(self.context, &mut pointer, timeout_ms) };
         if status != super::RK_SUCCESS || pointer.is_null() {
@@ -212,13 +227,22 @@ impl Aiq {
 // shared). The engine hands it to the night monitor and keeps no other user: the
 // capture thread only created it, so at most one thread calls into it at a time.
 unsafe impl Send for Aiq {}
+// SAFETY: sharing is only through `Arc<Aiq>` between the engine and the night
+// monitor, and only the monitor issues the `&self` calls, so the library never
+// sees concurrent calls on this context even though `&self` would permit them.
 unsafe impl Sync for Aiq {}
 
 impl Drop for Aiq {
     fn drop(&mut self) {
         if self.started {
+            // SAFETY: the context is still live (deinit follows below) and was
+            // successfully started; `&mut self` means no other user remains, and
+            // any `Statistics` borrowing it has already been dropped.
             unsafe { rk_aiq_uapi2_sysctl_stop(self.context, 0) };
         }
+        // SAFETY: `self.context` is the non-null handle from `init`, deinitialised
+        // exactly once here; nothing can use it afterwards since `self` is gone,
+        // and every `SmartIr` holds an `Arc` so none outlives it.
         unsafe { rk_aiq_uapi2_sysctl_deinit(self.context) };
     }
 }
@@ -248,6 +272,9 @@ impl Statistics<'_> {
 
 impl Drop for Statistics<'_> {
     fn drop(&mut self) {
+        // SAFETY: `pointer` is the non-null block `get3AStatsBlk` returned for
+        // `context`, released exactly once here; the `'a` borrow of `Aiq`
+        // guarantees the context has not been deinitialised yet.
         unsafe { rk_aiq_uapi2_sysctl_release3AStatsRef(self.context, self.pointer) };
     }
 }
@@ -272,6 +299,8 @@ impl SmartIr {
     /// reference engine treats as "no automatic night mode" rather than a
     /// failure to start.
     pub fn open(aiq: Arc<Aiq>) -> Result<Option<Self>, Error> {
+        // SAFETY: `aiq.context` is a live AIQ handle, and the `Arc` stored in the
+        // returned detector keeps it alive for as long as the detector exists.
         let context = unsafe { rk_smart_ir_init(aiq.context) };
         if context.is_null() {
             return Ok(None);
@@ -291,6 +320,9 @@ impl SmartIr {
     /// for the same reason.
     pub fn is_night(&mut self, statistics: &Statistics<'_>, current: bool) -> Result<bool, Error> {
         let mut is_night: c_int = current as c_int;
+        // SAFETY: `self.context` is the live detector handle; `statistics` is an
+        // unreleased block borrowed for the call from the same AIQ context this
+        // detector is attached to; `is_night` is a valid local in/out parameter.
         super::check(unsafe {
             rk_smart_ir_runOnce(self.context, statistics.pointer(), &mut is_night)
         })?;
@@ -302,12 +334,18 @@ impl SmartIr {
     /// Without this the library runs on defaults that are not this sensor's; see
     /// [`FACTORY_TUNING`].
     pub fn configure(&mut self, config: &SmartIrConfig) -> Result<(), Error> {
+        // SAFETY: `self.context` is the live detector handle, and `config` is a
+        // borrowed `#[repr(C)]` struct whose seven-word layout is asserted above;
+        // the library copies it and keeps no reference.
         super::check(unsafe { rk_smart_ir_config(self.context, config) })
     }
 }
 
 impl Drop for SmartIr {
     fn drop(&mut self) {
+        // SAFETY: `self.context` is the non-null handle from `rk_smart_ir_init`,
+        // released exactly once; `self.aiq` is dropped only after this, so the
+        // AIQ context it is attached to is still live.
         unsafe { rk_smart_ir_deInit(self.context) };
     }
 }

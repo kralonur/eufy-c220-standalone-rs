@@ -52,6 +52,10 @@ impl Shutdown {
             self.client_fd.load(Ordering::SeqCst),
         ] {
             if descriptor >= 0 {
+                // SAFETY: `shutdown(2)` takes only integers and is async-signal-
+                // safe. A stale descriptor yields EBADF/ENOTSOCK, which is ignored;
+                // owners clear registrations before closing, which limits (but
+                // cannot fully exclude) hitting a reused descriptor number.
                 unsafe { libc::shutdown(descriptor, libc::SHUT_RDWR) };
             }
         }
@@ -96,6 +100,8 @@ pub fn install(shutdown: &Shutdown) -> Result<(), Error> {
     );
     install_handler(SIGTERM)?;
     install_handler(SIGINT)?;
+    // SAFETY: SIG_IGN is a valid disposition for SIGPIPE and `signal` takes only
+    // integers; no Rust handler or data is involved.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     // A process that dies of a fault on the camera leaves nothing behind - no
     // debugger, no core that survives a reboot - so the last thing it does is say
@@ -116,6 +122,9 @@ const FATAL_SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, li
 /// Log which signal killed the process, then die the way it would have.
 extern "C" fn handle_fatal(signal: c_int) {
     crate::platform::media_log!("media_signal={signal}");
+    // SAFETY: `signal` and `raise` are async-signal-safe and take only integers;
+    // restoring SIG_DFL before re-raising makes the process die of this signal
+    // instead of re-entering this handler.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
@@ -133,6 +142,8 @@ extern "C" fn handle_stop(_signal: c_int) {
 }
 
 fn install_handler_with(signal: c_int, handler: extern "C" fn(c_int)) -> Result<(), Error> {
+    // SAFETY: `handler` is an `extern "C" fn(c_int)`, the ABI `signal` expects,
+    // and every handler passed here does only async-signal-safe work.
     let previous = unsafe { libc::signal(signal, handler as *const () as libc::sighandler_t) };
     if previous == libc::SIG_ERR {
         return Err(Error::last());
@@ -141,6 +152,9 @@ fn install_handler_with(signal: c_int, handler: extern "C" fn(c_int)) -> Result<
 }
 
 fn install_handler(signal: c_int) -> Result<(), Error> {
+    // SAFETY: `handle_stop` is an `extern "C" fn(c_int)`; it only reads an
+    // atomic pointer published before this call and then calls `request`, which
+    // is limited to atomics and `shutdown(2)`, so it is async-signal-safe.
     let previous = unsafe { libc::signal(signal, handle_stop as *const () as libc::sighandler_t) };
     if previous == libc::SIG_ERR {
         return Err(Error::last());

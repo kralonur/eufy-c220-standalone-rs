@@ -299,7 +299,7 @@ impl Speaker {
             }
         };
         if let Err(error) = self.output.play(
-            block.block(),
+            &block,
             length,
             sound_mode,
             timestamp_us,
@@ -502,10 +502,16 @@ fn start_media_system() -> Result<(), Error> {
         let value = CString::new(value).map_err(|_| Error::from_errno(libc::EINVAL))?;
         // Overwrite: the engine's own settings win over whatever the launching
         // environment carries, as in the reference engine.
+        // SAFETY: both arguments are NUL-terminated `CString`s that outlive the
+        // call (setenv copies them). `setenv` is not thread-safe, but this runs
+        // at the top of `Backend::start`, before any producer thread is spawned,
+        // and nothing else in the process reads the environment concurrently.
         if unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) } != 0 {
             return Err(Error::last());
         }
     }
+    // SAFETY: argument-less vendor initializer, called once per backend start
+    // before any other MPI call, as the reference engine does in `main`.
     crate::vendor::check(unsafe { mpi::RK_MPI_SYS_Init() })
 }
 

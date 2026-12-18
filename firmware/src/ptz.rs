@@ -173,6 +173,9 @@ impl PtzController {
             .file
             .lock()
             .map_err(|_| io::Error::other("PTZ device lock poisoned"))?;
+        // SAFETY: the descriptor belongs to the locked, open `File`, and
+        // `VENDOR_INIT` is a `'static` array of the 20 `i32` words the driver's
+        // init request reads; the driver only reads through the pointer.
         let result = unsafe { ioctl(file.as_raw_fd(), PTZ_IOC_INIT, VENDOR_INIT.as_ptr()) };
         check_ioctl(result, "PTZ initialization")
     }
@@ -333,6 +336,9 @@ impl PtzController {
             .lock()
             .map_err(|_| io::Error::other("PTZ device lock poisoned"))?;
         let mut position = [0_i32; 4];
+        // SAFETY: the descriptor belongs to the locked, open `File`, and
+        // `position` is a live, writable local of the four `i32` words the
+        // driver writes for a position read.
         let result = unsafe { ioctl(file.as_raw_fd(), PTZ_IOC_GET_POS, position.as_mut_ptr()) };
         check_ioctl(result, "PTZ position read")?;
         Ok((position[2], position[3]))

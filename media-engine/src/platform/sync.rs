@@ -33,6 +33,9 @@ pub struct Mutex<T> {
 // SAFETY: the mutex is what makes access to the value safe, and it is held for
 // the whole of a guard's life.
 unsafe impl<T: Send> Send for Mutex<T> {}
+// SAFETY: shared access to `value` only happens through a Guard, which holds the
+// pthread lock, so at most one thread reaches the T at a time; `T: Send` suffices
+// since the value may be accessed from whichever thread locks it.
 unsafe impl<T: Send> Sync for Mutex<T> {}
 
 impl<T> Mutex<T> {

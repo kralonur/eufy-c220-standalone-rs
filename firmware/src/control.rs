@@ -746,6 +746,8 @@ async fn reboot() -> Vec<u8> {
         tokio::time::sleep(REBOOT_DELAY).await;
         // NVRAM is journalled and the clock's stored time is deliberately cheap to
         // lose, but syncing first costs nothing and an abrupt reset is still worse.
+        // SAFETY: `sync` takes no arguments, cannot fail and touches no Rust
+        // memory; it only blocks this task's worker while caches are flushed.
         unsafe { libc::sync() };
         match Command::new(REBOOT_PROGRAM).arg(REBOOT_ARGUMENT).spawn() {
             Ok(_) => tracing::warn!("rebooting on request through the control API"),

@@ -175,15 +175,19 @@ pub struct VideoFrameInfo {
 }
 
 /// One encoded chunk produced by the encoder.
+///
+/// Neither `Copy` nor constructible outside this module: a pack's block belongs to
+/// the encoder only until its stream is released, so the only way to reach one is
+/// a borrow of the [`EncodedStreamBuffer`] it was written into, and releasing the
+/// stream needs that buffer mutably.
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct EncodedPack {
-    pub block: Block,
-    pub length: u32,
-    pub pts: u64,
-    pub frame_end: i32,
-    pub stream_end: i32,
-    pub reserved: [u8; 112],
+    block: Block,
+    length: u32,
+    pts: u64,
+    frame_end: i32,
+    stream_end: i32,
+    reserved: [u8; 112],
 }
 
 /// Encoded chunks for one frame, as handed back by the encoder.
@@ -422,12 +426,19 @@ impl MmzBuffer {
             return Err(Error::from_errno(libc::EINVAL));
         };
         let mut block: Block = ptr::null_mut();
+        // SAFETY: `block` is a live, writable local the allocator stores the new
+        // handle into; null name/option strings are accepted by the vendor ABI and
+        // `size` was range-checked into `u32` above.
         check(unsafe { RK_MPI_SYS_MmzAlloc(&mut block, ptr::null(), ptr::null(), size) })?;
         if block.is_null() {
             return Err(Error::from_errno(libc::ENOMEM));
         }
+        // SAFETY: `block` is the non-null handle the allocator just returned and
+        // has not been freed; the call only looks up its CPU mapping.
         let pointer = unsafe { RK_MPI_MB_Handle2VirAddr(block) } as *mut u8;
         if pointer.is_null() {
+            // SAFETY: `block` was allocated above and is not stored anywhere
+            // else, so freeing it here is the only release and cannot double-free.
             unsafe { RK_MPI_SYS_MmzFree(block) };
             return Err(Error::from_errno(libc::ENOMEM));
         }
@@ -471,6 +482,8 @@ impl MmzBuffer {
     /// This is the reference engine's `MmzFlushCache(block, RK_TRUE)`: without
     /// it the CPU can read bytes the ISP or encoder wrote only into memory.
     pub fn invalidate(&self) {
+        // SAFETY: `self.block` is the live handle this value owns; it is only
+        // freed in `Drop`, which cannot run while `&self` is borrowed.
         unsafe { RK_MPI_SYS_MmzFlushCache(self.block, 1) };
     }
 
@@ -478,12 +491,16 @@ impl MmzBuffer {
     ///
     /// This is `MmzFlushCache(block, RK_FALSE)`.
     pub fn flush(&self) {
+        // SAFETY: as in `invalidate`, `self.block` is owned and still allocated.
         unsafe { RK_MPI_SYS_MmzFlushCache(self.block, 0) };
     }
 }
 
 impl Drop for MmzBuffer {
     fn drop(&mut self) {
+        // SAFETY: this value uniquely owns the block allocated in `allocate`, and
+        // `Drop` runs once, so this is its single free; no slice borrowed from the
+        // mapping can outlive `self`.
         unsafe { RK_MPI_SYS_MmzFree(self.block) };
     }
 }
@@ -525,6 +542,10 @@ impl<'a> ExternalBlock<'a> {
             free_callback: None,
             opaque: address as *mut c_void,
         };
+        // SAFETY: `block` and `config` are live locals for the duration of the
+        // call; `config` describes exactly `buffer`'s address and length, with no
+        // free callback, so the vendor never frees memory it does not own. The
+        // `'a` borrow keeps `buffer` alive until the block is released in `Drop`.
         check(unsafe { RK_MPI_SYS_CreateMB(&mut block, &config) })?;
         if block.is_null() {
             return Err(Error::from_errno(libc::ENOMEM));
@@ -545,6 +566,9 @@ impl<'a> ExternalBlock<'a> {
 
 impl Drop for ExternalBlock<'_> {
     fn drop(&mut self) {
+        // SAFETY: `self.block` is the non-null handle created in `new` and owned
+        // only by this value; `Drop` runs once and before the `'a` borrow of the
+        // wrapped buffer ends.
         unsafe { RK_MPI_MB_ReleaseMB(self.block) };
     }
 }
@@ -592,12 +616,19 @@ impl AudioOutput {
             channel_enabled: false,
             resampling: false,
         };
+        // SAFETY: `attributes` is a valid reference to a `#[repr(C)]` struct of
+        // the vendor's layout (size asserted above), read-only for the call.
         check(unsafe { RK_MPI_AO_SetPubAttr(device, attributes) })?;
+        // SAFETY: plain integer device id; no pointers are passed.
         check(unsafe { RK_MPI_AO_Enable(device) })?;
         output.enabled = true;
+        // SAFETY: `params` is a valid reference to a `#[repr(C)]` struct that the
+        // vendor takes as `const` and only reads during the call.
         check(unsafe { RK_MPI_AO_SetChnParams(device, channel, params) })?;
+        // SAFETY: integer ids only; the device was enabled just above.
         check(unsafe { RK_MPI_AO_EnableChn(device, channel) })?;
         output.channel_enabled = true;
+        // SAFETY: integer ids and rate only; the channel was enabled just above.
         check(unsafe { RK_MPI_AO_EnableReSmp(device, channel, input_rate) })?;
         output.resampling = true;
         output.set_volume(volume)?;
@@ -607,11 +638,13 @@ impl AudioOutput {
 
     /// Set the output volume.
     pub fn set_volume(&mut self, volume: i32) -> Result<(), Error> {
+        // SAFETY: integer device id and volume only; no memory is shared.
         check(unsafe { RK_MPI_AO_SetVolume(self.device, volume) })
     }
 
     /// Route the output to a track.
     pub fn set_track_mode(&mut self, mode: i32) -> Result<(), Error> {
+        // SAFETY: integer device id and mode only; no memory is shared.
         check(unsafe { RK_MPI_AO_SetTrackMode(self.device, mode) })
     }
 
@@ -622,7 +655,7 @@ impl AudioOutput {
     /// divided by the channel count otherwise.
     pub fn play(
         &mut self,
-        block: Block,
+        block: &ExternalBlock<'_>,
         length: u32,
         sound_mode: i32,
         timestamp: u64,
@@ -630,7 +663,7 @@ impl AudioOutput {
         timeout_ms: i32,
     ) -> Result<(), Error> {
         let frame = AudioFrame {
-            block,
+            block: block.block(),
             bit_width: AUDIO_BIT_WIDTH_16,
             sound_mode,
             timestamp,
@@ -638,11 +671,15 @@ impl AudioOutput {
             length,
             bypass_block: 0,
         };
+        // SAFETY: `frame` is a live `#[repr(C)]` local the vendor only reads
+        // (`const` pointer), and its block is the live handle `block` owns, kept
+        // alive with the samples it wraps by the borrow for the whole call.
         check(unsafe { RK_MPI_AO_SendFrame(self.device, self.channel, &frame, timeout_ms) })
     }
 
     /// Discard whatever is queued for playback.
     pub fn clear(&mut self) -> Result<(), Error> {
+        // SAFETY: integer ids only; the channel is enabled for this value's life.
         check(unsafe { RK_MPI_AO_ClearChnBuf(self.device, self.channel) })
     }
 }
@@ -655,15 +692,20 @@ impl Drop for AudioOutput {
         // device still owned, so an engine that restarts playback in-process
         // would find it held.
         if self.channel_enabled {
+            // SAFETY: integer ids only, called once on an enabled channel.
             unsafe { RK_MPI_AO_ClearChnBuf(self.device, self.channel) };
         }
         if self.resampling {
+            // SAFETY: integer ids only; undoes the `EnableReSmp` this value made.
             unsafe { RK_MPI_AO_DisableReSmp(self.device, self.channel) };
         }
         if self.channel_enabled {
+            // SAFETY: integer ids only; undoes the `EnableChn` this value made.
             unsafe { RK_MPI_AO_DisableChn(self.device, self.channel) };
         }
         if self.enabled {
+            // SAFETY: integer id only; undoes the `Enable` this value made, after
+            // the channel was torn down above.
             unsafe { RK_MPI_AO_Disable(self.device) };
         }
     }
@@ -722,11 +764,18 @@ impl AudioInput {
             enabled: false,
             channel_enabled: false,
         };
+        // SAFETY: `attributes` is a valid reference to a `#[repr(C)]` struct of
+        // the vendor's layout (size asserted above), read-only for the call.
         check(unsafe { RK_MPI_AI_SetPubAttr(device, attributes) })?;
+        // SAFETY: plain integer device id; no pointers are passed.
         check(unsafe { RK_MPI_AI_Enable(device) })?;
         input.enabled = true;
+        // SAFETY: `params` is a writable stack copy, live for the call, so the
+        // vendor may write through the pointer without touching caller memory.
         check(unsafe { RK_MPI_AI_SetChnParam(device, channel, &mut params) })?;
+        // SAFETY: integer device id and mode only.
         check(unsafe { RK_MPI_AI_SetTrackMode(device, track_mode) })?;
+        // SAFETY: integer ids only; the device was enabled and configured above.
         check(unsafe { RK_MPI_AI_EnableChn(device, channel) })?;
         input.channel_enabled = true;
         Ok(input)
@@ -738,9 +787,12 @@ impl Drop for AudioInput {
         // The reference engine disables the channel and the device; the resampler
         // and voice-enhancement paths the vendor supports are not enabled here.
         if self.channel_enabled {
+            // SAFETY: integer ids only; undoes the `EnableChn` this value made.
             unsafe { RK_MPI_AI_DisableChn(self.device, self.channel) };
         }
         if self.enabled {
+            // SAFETY: integer id only; undoes the `Enable` this value made, after
+            // the channel was disabled above.
             unsafe { RK_MPI_AI_Disable(self.device) };
         }
     }
@@ -771,6 +823,9 @@ impl AudioEncoder {
     /// in read-only memory is a fault rather than an error code.
     pub fn open(channel: c_int, attributes: &AudioEncoderAttributes) -> Result<Self, Error> {
         let mut attributes = *attributes;
+        // SAFETY: `attributes` is a writable `#[repr(C)]` stack copy, live for the
+        // call; its `reserved_pointer` is null, so the vendor dereferences nothing
+        // else.
         check(unsafe { RK_MPI_AENC_CreateChn(channel, &mut attributes) })?;
         Ok(Self {
             channel,
@@ -797,10 +852,14 @@ impl AudioEncoder {
             sequence: 0,
             bypass_block: 0,
         };
+        // SAFETY: `stream` is a writable `#[repr(C)]` local, live for the call;
+        // the channel was created in `open` and is not destroyed before `Drop`.
         if unsafe { RK_MPI_AENC_GetStream(self.channel, &mut stream, timeout_ms) } != RK_SUCCESS {
             return None;
         }
         if stream.block.is_null() || stream.length == 0 {
+            // SAFETY: `stream` is the description `GetStream` just filled in and
+            // has not been released; it is returned exactly once here.
             unsafe { RK_MPI_AENC_ReleaseStream(self.channel, &mut stream) };
             return None;
         }
@@ -815,6 +874,9 @@ impl Drop for AudioEncoder {
     fn drop(&mut self) {
         // Remove the system edge before destroying the endpoint it targets.
         drop(self.binding.take());
+        // SAFETY: integer channel id created in `open`; the binding is dropped
+        // first and any `AudioBlock` borrows `self` mutably, so no stream is
+        // outstanding when the channel goes away.
         unsafe { RK_MPI_AENC_DestroyChn(self.channel) };
     }
 }
@@ -841,6 +903,8 @@ impl AudioBlock<'_> {
     /// device-side cache to invalidate before reading it - the reference engine
     /// reads it directly too.
     pub fn data(&self) -> &[u8] {
+        // SAFETY: `stream.block` was checked non-null in `next_block` and stays
+        // owned by this unreleased stream while `&self` is borrowed.
         let pointer = unsafe { RK_MPI_MB_Handle2VirAddr(self.stream.block) } as *const u8;
         if pointer.is_null() {
             return &[];
@@ -858,6 +922,9 @@ impl AudioBlock<'_> {
 
 impl Drop for AudioBlock<'_> {
     fn drop(&mut self) {
+        // SAFETY: `self.stream` came from a successful `GetStream` on this
+        // encoder's channel, which the `&mut` borrow keeps alive; `Drop` releases
+        // it exactly once and no `data()` slice can outlive `self`.
         unsafe { RK_MPI_AENC_ReleaseStream(self.encoder.channel, &mut self.stream) };
     }
 }
@@ -886,6 +953,8 @@ struct AudioBinding {
 impl AudioBinding {
     /// Create and own a capture-to-encoder edge.
     fn open(source: Channel, destination: Channel) -> Result<Self, Error> {
+        // SAFETY: `source` and `destination` are `#[repr(C)]` locals, live for
+        // the call and only read through `const` pointers.
         check(unsafe { RK_MPI_SYS_Bind(&source, &destination) })?;
         Ok(Self {
             source,
@@ -896,6 +965,8 @@ impl AudioBinding {
 
 impl Drop for AudioBinding {
     fn drop(&mut self) {
+        // SAFETY: both channels are fields of `self`, live and only read through
+        // `const` pointers; this undoes the bind made in `open`, once.
         let _ = check(unsafe { RK_MPI_SYS_UnBind(&self.source, &self.destination) });
     }
 }
@@ -948,6 +1019,8 @@ impl EncoderChannel {
     /// read-only memory is a fault rather than an error code.
     pub fn create(channel: c_int, attributes: &ChannelAttributes) -> Result<Self, Error> {
         let mut attributes = *attributes;
+        // SAFETY: `attributes` is a writable `#[repr(C)]` stack copy, live for the
+        // call, so the vendor may write through it.
         check(unsafe { RK_MPI_VENC_CreateChn(channel, &mut attributes) })?;
         let mut value = Self {
             channel,
@@ -965,6 +1038,7 @@ impl EncoderChannel {
         let mut params = ReceivePictureParams {
             receive_picture_count: -1,
         };
+        // SAFETY: `params` is a writable `#[repr(C)]` local, live for the call.
         check(unsafe { RK_MPI_VENC_StartRecvFrame(self.channel, &mut params) })?;
         self.receiving = true;
         Ok(())
@@ -973,8 +1047,22 @@ impl EncoderChannel {
     /// Encode one captured frame.
     ///
     /// The description is copied for the same reason the attributes are.
-    pub fn send_frame(&mut self, frame: &VideoFrameInfo, timeout_ms: i32) -> Result<(), Error> {
+    ///
+    /// # Safety
+    ///
+    /// `frame.frame.block` must be a live vendor block, and the plane addresses in
+    /// `frame.frame.virtual_addresses` must point into that block's mapping with
+    /// room for the frame `width`, `height` and `pixel_format` describe. The
+    /// encoder reads the frame during the call, so the block must stay allocated
+    /// and must not be handed back to the capture device until this returns.
+    pub unsafe fn send_frame(
+        &mut self,
+        frame: &VideoFrameInfo,
+        timeout_ms: i32,
+    ) -> Result<(), Error> {
         let mut frame = *frame;
+        // SAFETY: `frame` is a writable stack copy, live for the call; the block
+        // and plane addresses it carries are valid by this function's contract.
         check(unsafe { RK_MPI_VENC_SendFrame(self.channel, &mut frame, timeout_ms) })
     }
 
@@ -985,27 +1073,39 @@ impl EncoderChannel {
         timeout_ms: i32,
     ) -> Result<(), Error> {
         buffer.reset();
+        // SAFETY: `buffer.stream()` points at the buffer's stream description,
+        // whose `packs` points at its own `PACKS`-element array with
+        // `pack_count = PACKS`, so the encoder writes only within the buffer; the
+        // `&mut` borrow keeps both alive and unmoved for the call.
         check(unsafe { RK_MPI_VENC_GetStream(self.channel, buffer.stream(), timeout_ms) })
     }
 
     /// Return the encoded output to the encoder.
     ///
-    /// Taking `&mut` of the buffer is what makes the packs' contents unusable
-    /// afterwards: the encoder may overwrite them as soon as this returns.
+    /// Taking `&mut` of the buffer ends every borrow of its packs, and the packs
+    /// are cleared afterwards, so nothing can read a block the encoder may
+    /// overwrite as soon as this returns.
     pub fn release_stream<const PACKS: usize>(
         &mut self,
         buffer: &mut EncodedStreamBuffer<PACKS>,
     ) -> Result<(), Error> {
-        check(unsafe { RK_MPI_VENC_ReleaseStream(self.channel, buffer.stream()) })
+        // SAFETY: as in `get_stream`, the pointer and its pack array are valid
+        // and pinned by the `&mut` borrow for the call.
+        let released = check(unsafe { RK_MPI_VENC_ReleaseStream(self.channel, buffer.stream()) });
+        buffer.reset();
+        released
     }
 }
 
 impl Drop for EncoderChannel {
     fn drop(&mut self) {
         if self.receiving {
+            // SAFETY: integer id only; undoes the `StartRecvFrame` this value made.
             unsafe { RK_MPI_VENC_StopRecvFrame(self.channel) };
         }
         if self.created {
+            // SAFETY: integer id only; undoes the `CreateChn` this value made,
+            // once, after receiving has stopped.
             unsafe { RK_MPI_VENC_DestroyChn(self.channel) };
         }
     }
@@ -1031,17 +1131,19 @@ pub struct EncodedStreamBuffer<const PACKS: usize> {
 }
 
 impl<const PACKS: usize> EncodedStreamBuffer<PACKS> {
+    const EMPTY_PACK: EncodedPack = EncodedPack {
+        block: ptr::null_mut(),
+        length: 0,
+        pts: 0,
+        frame_end: 0,
+        stream_end: 0,
+        reserved: [0; 112],
+    };
+
     /// Create an empty buffer.
     pub fn new() -> Self {
         Self {
-            packs: [EncodedPack {
-                block: ptr::null_mut(),
-                length: 0,
-                pts: 0,
-                frame_end: 0,
-                stream_end: 0,
-                reserved: [0; 112],
-            }; PACKS],
+            packs: [Self::EMPTY_PACK; PACKS],
             stream: EncodedStream {
                 packs: ptr::null_mut(),
                 pad: [0; 3],
@@ -1065,6 +1167,7 @@ impl<const PACKS: usize> EncodedStreamBuffer<PACKS> {
             pack.block = ptr::null_mut();
             pack.length = 0;
         }
+        self.stream.pack_count = 0;
     }
 
     /// The packs the encoder filled in, in order.
@@ -1091,6 +1194,16 @@ impl<const PACKS: usize> core::fmt::Debug for EncodedStreamBuffer<PACKS> {
 }
 
 impl EncodedPack {
+    /// The length the encoder reported for this pack, in bytes.
+    pub fn len(&self) -> usize {
+        self.length as usize
+    }
+
+    /// Whether the encoder reported an empty pack.
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
     /// The encoded bytes in this pack.
     ///
     /// `None` means the encoder produced an empty pack, which the reference
@@ -1101,14 +1214,19 @@ impl EncodedPack {
         }
         // The encoder wrote this buffer by DMA, so drop stale cache lines before
         // reading it (the reference engine's `MmzFlushCache(block, RK_TRUE)`).
+        // SAFETY: `self.block` is non-null (checked above). Packs exist only inside
+        // an `EncodedStreamBuffer` and are reached through a borrow of it, and a
+        // non-null block there was written by `get_stream` and is cleared by
+        // `release_stream`, so it is a live encoder block for this borrow.
         unsafe { RK_MPI_SYS_MmzFlushCache(self.block, 1) };
+        // SAFETY: same live, non-null block handle as above.
         let pointer = unsafe { RK_MPI_MB_Handle2VirAddr(self.block) } as *const u8;
         if pointer.is_null() {
             return None;
         }
         // SAFETY: the pack describes `length` bytes in a block the encoder owns
-        // until the stream is released, and the caller cannot release it while it
-        // holds this borrow.
+        // until the stream is released, and releasing needs the buffer mutably,
+        // which this borrow prevents.
         Some(unsafe { core::slice::from_raw_parts(pointer, self.length as usize) })
     }
 }

@@ -77,6 +77,10 @@ impl MmapAllocator {
             return ptr::null_mut();
         };
 
+        // SAFETY: a null hint with MAP_PRIVATE | MAP_ANONYMOUS, fd -1 and offset
+        // 0 asks the kernel for fresh zeroed pages and touches no existing
+        // memory. `platform_mmap` is bound to the symbol whose 64-bit offset
+        // matches this declaration on each pointer width; failure is MAP_FAILED.
         let mapping = unsafe {
             platform_mmap(
                 ptr::null_mut(),
@@ -102,6 +106,13 @@ impl MmapAllocator {
         // The header sits directly in front of the payload so `dealloc` can find
         // it from the payload pointer alone.
         let header = (payload - HEADER_LEN) as *mut usize;
+        // SAFETY: the mapping is `total` writable bytes from `base`, and
+        // `payload - base <= HEADER_LEN + align - 1`, so `header` lies in
+        // `[base, base + HEADER_LEN + align)`, inside the mapping. It is
+        // usize-aligned: `base` is page-aligned, so `payload` is
+        // `base + HEADER_LEN` when `align <= HEADER_LEN` and otherwise a
+        // multiple of the larger power-of-two `align`; both are multiples of
+        // `size_of::<usize>()`, as is HEADER_LEN.
         unsafe {
             header.write(total);
             header.add(1).write(offset);
@@ -110,6 +121,10 @@ impl MmapAllocator {
     }
 }
 
+// SAFETY: `alloc` returns null on failure or a fresh private mapping aligned to
+// `layout.align()` with at least `layout.size()` bytes, never shared with another
+// live allocation; `dealloc` recovers and unmaps exactly that mapping from the
+// header `map` wrote. The allocator has no state, so it is trivially thread-safe.
 unsafe impl GlobalAlloc for MmapAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() == 0 {
@@ -117,6 +132,8 @@ unsafe impl GlobalAlloc for MmapAllocator {
             // is handed a dangling, well-aligned pointer instead.
             return layout.align() as *mut u8;
         }
+        // SAFETY: `map` has no precondition beyond the GlobalAlloc contract this
+        // function already imposes on the caller; the size is non-zero here.
         unsafe { Self::map(layout) }
     }
 
@@ -124,10 +141,20 @@ unsafe impl GlobalAlloc for MmapAllocator {
         if pointer.is_null() || layout.size() == 0 {
             return;
         }
+        // SAFETY: the caller guarantees `pointer` came from `alloc` with this
+        // non-zero layout, so `map` placed a usize-aligned two-word header
+        // HEADER_LEN bytes in front of it, inside the same mapping.
         let header = unsafe { pointer.sub(HEADER_LEN) as *const usize };
+        // SAFETY: `header` points at the initialized `total` word written by `map`.
         let total = unsafe { header.read() };
+        // SAFETY: the second header word is the initialized payload offset.
         let offset = unsafe { header.add(1).read() };
+        // SAFETY: `offset` is the distance from the mapping base to `pointer`,
+        // so the result is the mapping base, within the same allocation.
         let base = unsafe { pointer.sub(offset) };
+        // SAFETY: `base`/`total` are exactly the address and length `mmap`
+        // returned for this allocation, and the caller relinquishes it here,
+        // so no live reference into the unmapped pages remains.
         unsafe { libc::munmap(base as *mut c_void, total) };
     }
 }
@@ -140,10 +167,14 @@ mod tests {
     /// Allocate through the allocator directly, because `std` owns the global
     /// allocator in a test binary.
     fn allocate(layout: Layout) -> *mut u8 {
+        // SAFETY: the tests only pass layouts built by `Layout::from_size_align`;
+        // zero sizes are handled by the allocator itself.
         unsafe { GlobalAlloc::alloc(&MmapAllocator, layout) }
     }
 
     fn free(pointer: *mut u8, layout: Layout) {
+        // SAFETY: every caller passes a pointer just returned by `allocate` with
+        // the same layout and does not use it afterwards.
         unsafe { GlobalAlloc::dealloc(&MmapAllocator, pointer, layout) }
     }
 
@@ -154,6 +185,8 @@ mod tests {
             let pointer = allocate(layout);
             assert!(!pointer.is_null(), "align {align}");
             assert_eq!(pointer as usize % align, 0, "align {align}");
+            // SAFETY: `pointer` is a live, non-null allocation of `layout.size()`
+            // bytes, and every index stays below that size.
             unsafe {
                 for index in 0..layout.size() {
                     pointer.add(index).write(index as u8);

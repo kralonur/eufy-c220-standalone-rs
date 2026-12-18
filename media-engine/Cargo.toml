@@ -2,6 +2,7 @@
 name = "c220-media-engine"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 [features]
 # Link the device paths. Off by default because the vendor libraries' own
@@ -18,3 +19,6 @@ c220-media-protocol = { path = "../media-protocol" }
 # link attributes and the crate never references `std`, so it cannot put a
 # thread-local segment in this binary (see the crate documentation).
 libc = { workspace = true }
+
+[lints]
+workspace = true

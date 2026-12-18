@@ -215,6 +215,9 @@ impl Format {
     /// The union is only meaningful once the driver has filled in a multi-planar
     /// format, which is what [`G_FMT`] on a capture queue does.
     pub unsafe fn pix_mp(&self) -> PixFormatMplane {
+        // SAFETY: the caller guarantees `pix_mp` is the active member. Both
+        // members are plain integers for which every bit pattern is valid, and
+        // the union is always fully initialized (built from `raw`).
         unsafe { self.fmt.pix_mp }
     }
 
@@ -224,6 +227,8 @@ impl Format {
     ///
     /// As [`Format::pix_mp`].
     pub unsafe fn pix_mp_mut(&mut self) -> &mut PixFormatMplane {
+        // SAFETY: as `pix_mp`; the borrow is tied to `&mut self`, so it is
+        // exclusive and cannot outlive the union.
         unsafe { &mut self.fmt.pix_mp }
     }
 }
@@ -374,6 +379,9 @@ impl StreamParm {
     /// The union is only meaningful for a capture queue, which is what this type
     /// is built for.
     pub unsafe fn capture_parm(&self) -> CaptureParm {
+        // SAFETY: the caller guarantees a capture queue. `CaptureParm` is all
+        // integers, so any bit pattern is valid, and the union is always fully
+        // initialized (built from `raw`).
         unsafe { self.parm.capture }
     }
 
@@ -383,6 +391,8 @@ impl StreamParm {
     ///
     /// As [`StreamParm::capture_parm`].
     pub unsafe fn capture_parm_mut(&mut self) -> &mut CaptureParm {
+        // SAFETY: as `capture_parm`; the borrow is tied to `&mut self`, so it is
+        // exclusive and cannot outlive the union.
         unsafe { &mut self.parm.capture }
     }
 }
@@ -423,6 +433,8 @@ impl CaptureDevice {
     /// same way.
     pub fn open(path: &str) -> Result<Self, Error> {
         let path = CString::new(path).map_err(|_| Error::from_errno(libc::EINVAL))?;
+        // SAFETY: `path` is a NUL-terminated `CString` that outlives the call; the
+        // flags are integers and no mode argument is needed without O_CREAT.
         let descriptor = unsafe {
             libc::open(
                 path.as_ptr(),
@@ -440,6 +452,8 @@ impl CaptureDevice {
 
     /// Ask the driver what the device can do.
     pub fn capabilities(&self) -> Result<Capability, Error> {
+        // SAFETY: `Capability` is `repr(C)` and contains only integer arrays and
+        // integers, so all-zero bytes are a valid value.
         let mut capability: Capability = unsafe { mem::zeroed() };
         self.request(QUERYCAP, &mut capability as *mut Capability as *mut c_void)?;
         Ok(capability)
@@ -561,6 +575,8 @@ impl CaptureDevice {
             revents: 0,
         };
         loop {
+            // SAFETY: `descriptor` is one live, exclusively borrowed `pollfd`,
+            // matching the count of 1, for the duration of the call.
             let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
             if ready >= 0 {
                 return Ok(ready > 0);
@@ -583,6 +599,10 @@ impl CaptureDevice {
     /// `xioctl`.
     fn request(&self, request: c_ulong, argument: *mut c_void) -> Result<(), Error> {
         loop {
+            // SAFETY: `self.descriptor` is open for `self`'s lifetime. Callers
+            // (all in this module) pass a pointer to a live `repr(C)` value whose
+            // size matches the one encoded in `request`, layout-checked above;
+            // QBUF/DQBUF additionally point `m.planes` at a live plane array.
             let result = unsafe { libc::ioctl(self.descriptor, request as _, argument) };
             if result >= 0 {
                 return Ok(());
@@ -600,6 +620,8 @@ impl Drop for CaptureDevice {
         if self.streaming {
             // Best effort: the driver is about to lose this descriptor anyway.
             let mut buffer_type = BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            // SAFETY: the descriptor is still open (closed below), and STREAMOFF
+            // reads one `u32` buffer type from a live local.
             unsafe {
                 libc::ioctl(
                     self.descriptor,
@@ -612,6 +634,8 @@ impl Drop for CaptureDevice {
         // it also tells the driver to drop its reference to the caller's memory,
         // which is about to be freed.
         let mut zero = RequestBuffers::user_pointer(0);
+        // SAFETY: the descriptor is still open, and `zero` is a live
+        // `RequestBuffers` of the 20 bytes REQBUFS encodes.
         unsafe {
             libc::ioctl(
                 self.descriptor,
@@ -619,6 +643,8 @@ impl Drop for CaptureDevice {
                 &mut zero as *mut RequestBuffers as *mut c_void,
             )
         };
+        // SAFETY: `self` owns the descriptor from `open`, nothing else closes it,
+        // and `drop` runs once, so it is closed exactly once and never reused.
         unsafe { libc::close(self.descriptor) };
     }
 }

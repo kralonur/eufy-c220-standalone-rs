@@ -195,6 +195,8 @@ impl Engine {
     /// state, so [`Drop`] does not run for it. The next engine would unlink the
     /// file before binding anyway; this keeps the filesystem honest.
     pub fn remove_socket_file(&self) {
+        // SAFETY: `socket_path` is an owned NUL-terminated `CString` that lives as
+        // long as `self`; `unlink` only reads it, and its failure is harmless.
         unsafe { libc::unlink(self.socket_path.as_ptr()) };
     }
 }

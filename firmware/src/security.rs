@@ -243,8 +243,8 @@ mod tests {
     #[test]
     fn unset_credentials_leave_auth_disabled() {
         let _guard = ENV_LOCK.lock().unwrap();
-        // Tests serialize environment mutation; no other test can observe these
-        // temporary values while the lock is held.
+        // SAFETY: tests serialize environment mutation; no other test can observe
+        // these temporary values while the lock is held.
         unsafe {
             std::env::remove_var("C220_TEST_USER");
             std::env::remove_var("C220_TEST_PASSWORD_FILE");
@@ -259,8 +259,8 @@ mod tests {
     #[test]
     fn partial_credentials_are_rejected() {
         let _guard = ENV_LOCK.lock().unwrap();
-        // Tests serialize environment mutation; no other test can observe these
-        // temporary values while the lock is held.
+        // SAFETY: tests serialize environment mutation; no other test can observe
+        // these temporary values while the lock is held.
         unsafe {
             std::env::set_var("C220_TEST_USER", "camera");
             std::env::remove_var("C220_TEST_PASSWORD_FILE");
@@ -270,7 +270,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("configured together"));
-        // The same lock protects cleanup from concurrent environment readers.
+        // SAFETY: the same lock protects cleanup from concurrent environment
+        // readers.
         unsafe {
             std::env::remove_var("C220_TEST_USER");
         }
@@ -296,8 +297,8 @@ mod tests {
             (&"a".repeat(64), None),
         ];
         for (input, expected) in cases {
-            // Tests serialize environment mutation; no other test can observe
-            // these temporary values while the lock is held.
+            // SAFETY: tests serialize environment mutation; no other test can
+            // observe these temporary values while the lock is held.
             unsafe { std::env::set_var(variable, input) };
             let result = host_label(variable, "c220").ok();
             assert_eq!(
@@ -306,6 +307,8 @@ mod tests {
                 "input {input:?} should be {expected:?}"
             );
         }
+        // SAFETY: still under ENV_LOCK, so no other test reads or writes the
+        // environment concurrently.
         unsafe { std::env::remove_var(variable) };
         assert_eq!(
             host_label(variable, "c220").expect("an unset name uses the default"),

@@ -154,10 +154,15 @@ mod camera {
             // handed the loader, so every index below `argc` is a valid pointer
             // to a NUL-terminated string on the initial stack.
             let pointer = unsafe { argv.add(index as usize) };
+            // SAFETY: `pointer` is `argv + index` with `index < argc`, an aligned
+            // element of the kernel-provided `argv` array, valid for the process.
             let pointer = unsafe { *pointer };
             if pointer.is_null() {
                 break;
             }
+            // SAFETY: `pointer` is a non-null `argv` entry, which the kernel
+            // guarantees is a NUL-terminated string on the initial stack that is
+            // never freed or mutated here, so the `'static` borrow is sound.
             let text = unsafe { CStr::from_ptr(pointer) };
             match text.to_str() {
                 Ok(text) => arguments.push(text),

@@ -407,6 +407,9 @@ fn capture_loop(
                 color_gamut: 0,
                 virtual_addresses: [
                     base as *mut core::ffi::c_void,
+                    // SAFETY: `input` is an MMZ mapping of `FRAME_SIZE` = W*H*3/2
+                    // bytes, so offset W*H (the start of the NV12 UV plane) stays
+                    // inside that one allocation and cannot overflow `isize`.
                     unsafe { base.add((WIDTH as usize) * (HEIGHT as usize)) }
                         as *mut core::ffi::c_void,
                     core::ptr::null_mut(),
@@ -419,7 +422,10 @@ fn capture_loop(
             reserved: 0,
         };
 
-        if channel.send_frame(&info, SEND_TIMEOUT_MS).is_err() {
+        // SAFETY: `info` names `input`'s live block, its plane addresses are the
+        // two NV12 planes inside that `FRAME_SIZE` mapping, and `input` is only
+        // requeued to the capture device after the call returns.
+        if unsafe { channel.send_frame(&info, SEND_TIMEOUT_MS) }.is_err() {
             stats.send_errors += 1;
             requeue(device, input, frame.index);
             sleep_us(SEND_RETRY_PAUSE_US);
@@ -438,7 +444,7 @@ fn capture_loop(
 
         let mut total = 0;
         for pack in stream.packs() {
-            let length = pack.length as usize;
+            let length = pack.len();
             if total + length > MAX_ACCESS_UNIT {
                 break;
             }

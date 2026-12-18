@@ -2,6 +2,7 @@
 name = "c220-firmware"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 base64 = { workspace = true, default-features = false, features = ["std"] }
@@ -34,3 +35,6 @@ zeroize = { workspace = true }
 [dev-dependencies]
 # Independent H.264 depacketizer verifies the production batch wire format.
 rtp = { workspace = true }
+
+[lints]
+workspace = true

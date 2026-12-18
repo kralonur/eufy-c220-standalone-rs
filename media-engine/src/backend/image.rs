@@ -147,6 +147,10 @@ impl ImagePath {
 fn set_hdr_mode() -> Result<(), Error> {
     let name = CString::new(HDR_MODE_VARIABLE).map_err(|_| Error::from_errno(libc::EINVAL))?;
     let value = CString::new(HDR_MODE_LINEAR).map_err(|_| Error::from_errno(libc::EINVAL))?;
+    // SAFETY: both arguments are NUL-terminated `CString`s that outlive the call
+    // (setenv copies them). `setenv` is not thread-safe, but this runs from
+    // `ImagePath::open` during `Backend::start`, before the night monitor or any
+    // other producer thread exists, so no thread reads the environment meanwhile.
     if unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) } != 0 {
         return Err(Error::last());
     }

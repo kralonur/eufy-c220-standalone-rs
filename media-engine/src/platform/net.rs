@@ -54,17 +54,21 @@ impl UnixListener {
     /// Create, bind and start listening on `path`.
     pub fn bind(path: &str) -> Result<Self, Error> {
         let path = CString::new(path).map_err(|_| Error::from_errno(libc::EINVAL))?;
+        // SAFETY: socket takes only integer arguments and returns a new fd or -1.
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return Err(Error::last());
         }
         let listener = Self { fd };
         // A socket file left behind by a crash would fail `bind` with EADDRINUSE.
+        // SAFETY: `path` is a NUL-terminated CString that outlives the call.
         unsafe { libc::unlink(path.as_ptr()) };
         bind_address(fd, &path)?;
+        // SAFETY: `path` is a NUL-terminated CString that outlives the call.
         if unsafe { libc::chmod(path.as_ptr(), SOCKET_MODE) } < 0 {
             return Err(Error::last());
         }
+        // SAFETY: `fd` is the bound socket owned by `listener`, still open.
         if unsafe { libc::listen(fd, BACKLOG) } < 0 {
             return Err(Error::last());
         }
@@ -74,6 +78,9 @@ impl UnixListener {
     /// Accept one connection.
     pub fn accept(&self) -> Result<UnixStream, Error> {
         loop {
+            // SAFETY: `self.fd` is the live listening socket owned by `self`;
+            // null address/length pointers are permitted and mean "no peer
+            // address". The returned fd is newly owned by the UnixStream.
             let fd = unsafe {
                 libc::accept4(
                     self.fd,
@@ -100,6 +107,8 @@ impl UnixListener {
 
 impl Drop for UnixListener {
     fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned exclusively by this listener and is closed
+        // exactly once, here.
         unsafe { libc::close(self.fd) };
     }
 }
@@ -131,6 +140,9 @@ impl UnixStream {
             seconds: (microseconds / 1_000_000) as KernelTime,
             microseconds: (microseconds % 1_000_000) as KernelTime,
         };
+        // SAFETY: `self.fd` is a live socket; the option value points at a
+        // stack `KernelTimeval` that outlives the call, and the passed length
+        // is its exact size, matching the kernel's own timeval layout.
         let result = unsafe {
             libc::setsockopt(
                 self.fd,
@@ -148,6 +160,8 @@ impl UnixStream {
 
     /// Read once, returning the number of bytes read (0 when the peer closed).
     pub fn read(&self, buffer: &mut [u8]) -> Result<usize, Error> {
+        // SAFETY: `self.fd` is a live socket, and the pointer/length pair is the
+        // exclusively borrowed `buffer`, so read writes only within it.
         let count =
             unsafe { libc::read(self.fd, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
         if count < 0 {
@@ -165,6 +179,8 @@ impl UnixStream {
     ///
     /// The shutdown handler calls this; it is async-signal-safe.
     pub fn shutdown(&self) {
+        // SAFETY: `self.fd` is the live socket owned by `self`; shutdown takes
+        // only integers and does not release the descriptor.
         unsafe { libc::shutdown(self.fd, libc::SHUT_RDWR) };
     }
 
@@ -176,6 +192,8 @@ impl UnixStream {
 
 impl Drop for UnixStream {
     fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned exclusively by this stream (clones own a
+        // separate dup) and is closed exactly once, here.
         unsafe { libc::close(self.fd) };
     }
 }
@@ -301,12 +319,17 @@ fn bind_address(fd: c_int, path: &CString) -> Result<(), Error> {
         return Err(Error::from_errno(libc::ENAMETOOLONG));
     }
 
+    // SAFETY: sockaddr_un is a plain C struct of integers and a char array,
+    // for which all-zero bytes are a valid value.
     let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
         *slot = *byte as libc::c_char;
     }
     let length = (size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: `fd` is a live AF_UNIX socket; `address` is a fully initialized
+    // sockaddr_un on the stack, and `length` covers the family plus the
+    // NUL-terminated path, which fits inside `sun_path` (checked above).
     let result = unsafe {
         libc::bind(
             fd,
@@ -371,9 +394,10 @@ mod tests {
         let (writer, mut reader) = StdStream::pair().expect("socket pair");
         let descriptor = writer.as_raw_fd();
         let buffer_size: c_int = 1_024;
-        // SAFETY: descriptor is live; buffer_size is a correctly sized int
-        // socket option. The small send buffer forces the record across sends.
+        // The small send buffer forces the record across sends.
         assert_eq!(
+            // SAFETY: descriptor is live (owned by `writer`); buffer_size is a
+            // correctly sized int socket option that outlives the call.
             unsafe {
                 libc::setsockopt(
                     descriptor,

@@ -2,6 +2,10 @@
 resolver = "3"
 members = ["firmware", "media-engine", "media-protocol"]
 
+# Every unsafe block and impl states the invariant that makes it sound.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [workspace.dependencies]
 base64 = { version = "0.23.1", default-features = false }
 bytes = "1.12.1"

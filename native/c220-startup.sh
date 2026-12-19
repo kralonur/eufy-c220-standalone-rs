@@ -111,6 +111,23 @@ stop_media_processes() {
     fi
 }
 
+# The network and the button come first: they are how a camera with a damaged
+# image is repaired, so nothing below - not even a missing binary - may stop them.
+# The vendor application that used to start the Wi-Fi supplicant is removed
+# from this image, so without this the camera would boot with a loaded driver
+# and no network. The bootstrap retries on its own and must never block the
+# firmware supervisor, so it runs in the background.
+if [ -x /home/script/c220-wifi.sh ]; then
+    /home/script/c220-wifi.sh &
+fi
+
+# The physical button is a recovery path: it has to work when the network, the
+# configuration or the firmware are broken, so it is started here, outside the
+# configuration loop, and never blocks anything.
+if [ -x /home/script/c220-button.sh ]; then
+    /home/script/c220-button.sh &
+fi
+
 if [ ! -x "$FIRMWARE" ]; then
     log_message "standalone firmware missing: $FIRMWARE"
     exit 1
@@ -135,21 +152,6 @@ fi
 stop_media_processes
 rm -f "$SOCKET"
 ulimit -c 0 2>/dev/null || true
-
-# The vendor application that used to start the Wi-Fi supplicant is removed
-# from this image, so without this the camera would boot with a loaded driver
-# and no network. The bootstrap retries on its own and must never block the
-# firmware supervisor, so it runs in the background.
-if [ -x /home/script/c220-wifi.sh ]; then
-    /home/script/c220-wifi.sh &
-fi
-
-# The physical button is a recovery path: it has to work when the network, the
-# configuration or the firmware are broken, so it is started here, outside the
-# configuration loop, and never blocks anything.
-if [ -x /home/script/c220-button.sh ]; then
-    /home/script/c220-button.sh &
-fi
 
 # The board's name is derived once: it identifies the hardware, so it cannot change
 # while this process runs, and reading it every iteration would only repeat work.
@@ -187,8 +189,10 @@ while :; do
             sleep "$RESTART_DELAY_SECONDS"
             continue
         fi
-        # This file is root-owned configuration, not untrusted request data.
-        if ! . "$SECURITY_CONFIG"; then
+        # This file is root-owned configuration, not untrusted request data. A
+        # syntax error inside a sourced file kills ash outright - the `if` never
+        # sees it - so the file is parsed with `sh -n` before it is sourced.
+        if ! sh -n "$SECURITY_CONFIG" 2>/dev/null || ! . "$SECURITY_CONFIG"; then
             log_message "invalid standalone security config: $SECURITY_CONFIG"
             trim_log
             sleep "$RESTART_DELAY_SECONDS"
@@ -201,7 +205,7 @@ while :; do
         if [ -r "$MQTT_CONFIG" ]; then
             if ! private_file_permissions_ok "$MQTT_CONFIG"; then
                 log_message "insecure permissions on $MQTT_CONFIG; ignoring MQTT settings"
-            elif ! . "$MQTT_CONFIG"; then
+            elif ! sh -n "$MQTT_CONFIG" 2>/dev/null || ! . "$MQTT_CONFIG"; then
                 log_message "could not source $MQTT_CONFIG; ignoring MQTT settings"
             fi
         fi

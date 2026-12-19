@@ -125,6 +125,27 @@ load_credentials() {
     fi
 }
 
+# Digest credentials for curl, on stdin as a config file rather than on the
+# command line, where any user on this host could read them from `ps`.
+curl_user_config() {
+    printf 'user = "%s"\n' "$(printf '%s:%s' "$HTTP_USER" "$HTTP_PASSWORD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
+# Percent-encode a URL userinfo component: the provisioning rules allow @ : / #
+# and % in a password, and each of those changes how a URL is parsed.
+url_encode() {
+    printf '%s' "$1" | od -An -tx1 -v | tr -s ' \n' ' ' | {
+        read -r bytes || true
+        for byte in $bytes; do
+            case $byte in
+                3[0-9]|4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]|2d|2e|5f|7e)
+                    printf "\\$(printf '%03o' "0x$byte")" ;;
+                *) printf '%%%s' "$byte" ;;
+            esac
+        done
+    }
+}
+
 # A TCP connect is the honest test: the ports a deployment must not reopen
 # (plaintext RTSP and the maintenance shell) are checked the same way.
 port_open() {
@@ -179,7 +200,7 @@ check_one_port() {
 
 check_status() {
     [ -n "$HTTP_PASSWORD" ] || { skip status "no HTTP credentials"; return 0; }
-    body=$(curl -skS --digest --user "$HTTP_USER:$HTTP_PASSWORD" --max-time 10 \
+    body=$(curl_user_config | curl -skS --digest --config - --max-time 10 \
         "https://$CAMERA:8080/status" 2>/dev/null) || body=
     if [ -z "$body" ]; then
         fail status "the authenticated /status request failed"
@@ -204,7 +225,7 @@ check_rtsps() {
     # ffprobe cannot verify a self-signed peer, so verification is off and the
     # probe is only used to prove the stream set.
     output=$(timeout 60 ffprobe -hide_banner -tls_verify 0 -rtsp_transport tcp \
-        -timeout 15000000 -i "rtsps://$RTSP_USER:$RTSP_PASSWORD@$CAMERA:322/live" 2>&1) || true
+        -timeout 15000000 -i "rtsps://$(url_encode "$RTSP_USER"):$(url_encode "$RTSP_PASSWORD")@$CAMERA:322/live" 2>&1) || true
     streams=$(printf '%s' "$output" | grep -c 'Stream #' || true)
     if printf '%s' "$output" | grep -q 'Video: hevc'; then
         pass rtsps "HEVC video with $streams stream(s) in total"
@@ -221,8 +242,8 @@ shell_session() {
 }
 
 maintenance_request() {
-    code=$(curl -skS -o /dev/null -w '%{http_code}' --digest \
-        --user "$HTTP_USER:$HTTP_PASSWORD" -X POST --max-time 10 \
+    code=$(curl_user_config | curl -skS -o /dev/null -w '%{http_code}' --digest \
+        --config - -X POST --max-time 10 \
         "https://$CAMERA:8080/maintenance/enable" 2>/dev/null) || true
     printf '%s' "${code:-000}"
 }

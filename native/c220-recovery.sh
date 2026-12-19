@@ -46,6 +46,10 @@ SD_DEVICES="/dev/mmcblk1p1 /dev/mmcblk1 /dev/mmcblk0p1 /dev/mmcblk0"
 # watching. A card must be inserted before the camera is powered on.
 CARD_NODE_GRACE_SECONDS=${CARD_NODE_GRACE_SECONDS:-2}
 CARD_MOUNT_RETRY_SECONDS=${CARD_MOUNT_RETRY_SECONDS:-4}
+# Longest one mount attempt may take. A failing card can hang a vfat mount in
+# the kernel, and this hook runs before the services, so an unbounded mount
+# would stall the whole boot.
+CARD_MOUNT_TIMEOUT_SECONDS=${CARD_MOUNT_TIMEOUT_SECONDS:-10}
 WIFI_TXT="$SD_MOUNT/wifi.txt"
 PROVISION_TXT="$SD_MOUNT/provision.txt"
 MAINTENANCE_TXT="$SD_MOUNT/maintenance.txt"
@@ -102,6 +106,15 @@ value_is_safe() {
     [ "$control_bytes" -eq 0 ]
 }
 
+# Replace an NVRAM file by writing a sibling and renaming it over the target. A
+# rename on one jffs2 filesystem is atomic, so a power cut leaves the old file or
+# the new one, never an empty or partial one. The content comes from stdin.
+replace_file() {
+    target=$1
+    (umask 077; cat >"$target.tmp") || { rm -f "$target.tmp"; return 1; }
+    mv -f "$target.tmp" "$target"
+}
+
 write_profile() {
     mode=$1
     ssid=$2
@@ -129,7 +142,7 @@ write_profile() {
         echo '}'
     } >"$RUNTIME" || return 1
     # The bootstrap reads the NVRAM copy, so that is the one that must survive.
-    cp -f "$RUNTIME" "$PROFILE" || return 1
+    replace_file "$PROFILE" <"$RUNTIME" || return 1
     return 0
 }
 
@@ -150,11 +163,15 @@ apply_network() {
     fi
     if [ "$mode" != "NONE" ]; then
         [ -n "$psk" ] || { log_message "$label rejected: PSK is required for MODE=$mode"; return 1; }
-        [ "${#psk}" -le 64 ] || { log_message "$label rejected: PSK is longer than 64 characters"; return 1; }
-        if [ "$mode" = "WPA" ] && [ "${#psk}" -lt 8 ]; then
-            log_message "$label rejected: a WPA PSK is 8 to 63 characters"
-            return 1
-        fi
+        # The profile quotes the key, so it is a passphrase: 8 to 63 characters
+        # for WPA, and 5 or 13 for WEP. A 64-character hex key would need to be
+        # written unquoted, and is not accepted here.
+        case "$mode:${#psk}" in
+            WPA:[89]|WPA:[1-5][0-9]|WPA:6[0-3]) ;;
+            WPA:*) log_message "$label rejected: a WPA PSK is 8 to 63 characters"; return 1 ;;
+            WEP:5|WEP:13) ;;
+            WEP:*) log_message "$label rejected: a WEP key is 5 or 13 characters"; return 1 ;;
+        esac
     fi
 
     if write_profile "$mode" "$ssid" "$psk"; then
@@ -240,7 +257,7 @@ write_secret() {
     mkdir -p "$SYSTEM_DIR" || return 1
     # Created with restrictive permissions from the first byte rather than
     # narrowed afterwards, so the password is never briefly world readable.
-    (umask 077; printf '%s\n' "$value" >"$path") || return 1
+    printf '%s\n' "$value" | replace_file "$path" || return 1
     chmod 600 "$path" || return 1
     return 0
 }
@@ -250,9 +267,9 @@ write_secret() {
 # their own certificate authority.
 install_card_certificate() {
     if [ -f "$CARD_CERT" ] && [ -f "$CARD_KEY" ]; then
-        (umask 077; cp "$CARD_KEY" "$KEY_FILE") || { log_message "card key could not be installed"; return 1; }
+        replace_file "$KEY_FILE" <"$CARD_KEY" || { log_message "card key could not be installed"; return 1; }
         chmod 600 "$KEY_FILE" || return 1
-        cp "$CARD_CERT" "$CERT_FILE" || { log_message "card certificate could not be installed"; return 1; }
+        replace_file "$CERT_FILE" <"$CARD_CERT" || { log_message "card certificate could not be installed"; return 1; }
         chmod 644 "$CERT_FILE" || return 1
         log_message "card certificate installed from cert.pem and key.pem"
         return 0
@@ -307,7 +324,7 @@ apply_provision_file() {
 
     # The config is written last: it is what makes the firmware accept the files
     # above, so it never points at a password file that does not exist yet.
-    if ! (umask 077; {
+    if ! {
         printf 'STANDALONE_RTSP_USERNAME=%s\n' "$rtsp_user"
         printf 'STANDALONE_RTSP_PASSWORD_FILE=%s\n' "$RTSP_PASSWORD_FILE"
         printf 'STANDALONE_HTTP_USERNAME=%s\n' "$http_user"
@@ -321,7 +338,7 @@ apply_provision_file() {
         if [ -n "$host_name" ]; then
             printf 'STANDALONE_HOST_NAME=%s\n' "$host_name"
         fi
-    } >"$SECURITY_CONFIG"); then
+    } | replace_file "$SECURITY_CONFIG"; then
         log_message "provision.txt rejected: $SECURITY_CONFIG could not be written"
         return 1
     fi
@@ -338,6 +355,28 @@ apply_provision_file() {
 }
 
 mkdir -p "$SD_MOUNT"
+
+# Mount one device, giving up after CARD_MOUNT_TIMEOUT_SECONDS. Done with a
+# background job and a deadline rather than `timeout`, which this BusyBox may not
+# ship. A mount stuck in the kernel cannot be killed, but the boot moves on.
+mount_with_deadline() {
+    mount -t vfat -o ro,nosuid,nodev,noexec "$1" "$SD_MOUNT" 2>>"$LOG_FILE" &
+    mount_pid=$!
+    # A healthy mount finishes in well under a second; look before the first
+    # full-second wait so the common case does not pay for it.
+    sleep 0.1 2>/dev/null || true
+    waited=0
+    while kill -0 "$mount_pid" 2>/dev/null; do
+        if [ "$waited" -ge "$CARD_MOUNT_TIMEOUT_SECONDS" ]; then
+            kill "$mount_pid" 2>/dev/null
+            log_message "mount of $1 did not finish in ${CARD_MOUNT_TIMEOUT_SECONDS}s; continuing without the card"
+            return 2
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$mount_pid"
+}
 
 # Read-only, noexec, nosuid: the card supplies data and nothing else.
 # /proc/mounts is used instead of `mountpoint`, which this BusyBox may not ship.
@@ -367,10 +406,14 @@ mount_card() {
     while :; do
         for device in $SD_DEVICES; do
             [ -b "$device" ] || continue
-            if mount -t vfat -o ro,nosuid,nodev,noexec "$device" "$SD_MOUNT" 2>>"$LOG_FILE"; then
-                log_message "card mounted read-only from $device"
-                return 0
-            fi
+            mount_with_deadline "$device"
+            case $? in
+                0)
+                    log_message "card mounted read-only from $device"
+                    return 0
+                    ;;
+                2) return 1 ;;
+            esac
             log_message "could not mount $device"
         done
         if [ "$attempt" -ge "$CARD_MOUNT_RETRY_SECONDS" ]; then

@@ -292,7 +292,9 @@ flowchart TD
 | Card ignored | Insert before power-on; FAT32, exact filenames at root, not `.txt.txt`. Read recovery log. |
 | No boot / unreadable home | Card/button cannot repair missing startup code. Use [hardware recovery](camera-internals.md#no-boot-recovery). |
 
-The 5-second action fires while holding; continuing to 10 seconds resets too.
+The 5-second action fires while holding; continuing to 10 seconds resets too. The
+5-second rescue profile lasts for this boot only: a reboot returns to the stored
+network.
 Rescue is a **client network**, not an AP hosted by the camera. Without a card,
 use its shell to repair protected NVRAM configuration and the Wi-Fi profile at
 `/home/nvram/fs_config/wpa_supplicant.conf`; `/home/script/wificonnect.sh` is the

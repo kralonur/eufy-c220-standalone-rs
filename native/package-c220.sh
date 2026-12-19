@@ -40,6 +40,27 @@ if [ "$SECURE_DEPLOYMENT" = 1 ] && [ "$REMOVE_LEGACY_MEDIA" != 1 ]; then
     exit 1
 fi
 
+# The stage is deleted and rebuilt, so it must be a directory of its own: never
+# the repository, `dist` (which holds flash backups), a parent of either, or /.
+stage_name=$(basename -- "$STAGE")
+case "$stage_name" in
+    /|.|..) echo "refusing to use $STAGE as the stage" >&2; exit 1 ;;
+esac
+stage_parent=$(CDPATH= cd -- "$(dirname -- "$STAGE")" 2>/dev/null && pwd) || {
+    echo "the parent of STAGE does not exist: $STAGE" >&2
+    exit 1
+}
+STAGE=${stage_parent%/}/$stage_name
+case "$REPO_ROOT/" in
+    "$STAGE"/*) echo "refusing to use $STAGE as the stage: it contains the repository" >&2; exit 1 ;;
+esac
+case "$STAGE" in
+    /|"$REPO_ROOT/dist"|"$REPO_ROOT/native"|"$REPO_ROOT/docs"|"$REPO_ROOT/target"|"$REPO_ROOT/firmware"|"$REPO_ROOT/media-engine"|"$REPO_ROOT/media-protocol")
+        echo "refusing to use $STAGE as the stage" >&2
+        exit 1
+        ;;
+esac
+
 rm -rf "$STAGE"
 mkdir -p "$STAGE/script" "$STAGE/lib"
 if [ -n "$BASE_HOME" ]; then
@@ -138,6 +159,14 @@ if [ -n "$SQUASHFS_OUT" ]; then
         echo "SQUASHFS_OUT requires BASE_HOME so factory /home files are preserved" >&2
         exit 1
     fi
+    # Hardening strips the factory startup tail, so an image without the hooks
+    # boots with no Wi-Fi and no services. A flashable image must carry both.
+    for hook in /home/script/c220-recovery.sh /home/script/c220-startup.sh; do
+        if ! grep -Fq "$hook" "$STAGE/script/app.sh" 2>/dev/null; then
+            echo "SQUASHFS_OUT image would not start $hook; set INSTALL_STARTUP_HOOK=1" >&2
+            exit 1
+        fi
+    done
     mkdir -p "$(dirname -- "$SQUASHFS_OUT")"
     # The extracted factory tree may have been unpacked by an unprivileged
     # builder. Firmware files must still be root-owned on the target.

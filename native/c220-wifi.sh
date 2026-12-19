@@ -6,12 +6,20 @@
 # wrapper the camera boots with the Wi-Fi driver loaded and no client, so it
 # never joins the LAN and cannot be reached or repaired over the network.
 #
-# The preserved /home/script/wificonnect_c.sh does the association work; this
-# script supplies the stored profile and retries until an address exists. One
-# failed attempt must never be final, because the driver loads asynchronously
-# and the access point can be slow or briefly absent at boot.
+# This script supplies the stored profile, starts the supplicant and the DHCP
+# client, and retries until an address exists. One failed attempt must never be
+# final, because the driver loads asynchronously and the access point can be slow
+# or briefly absent at boot.
+#
+# It does what the preserved vendor /home/script/wificonnect_c.sh does, except
+# for that script's last step: copying the runtime profile back over the stored
+# one in NVRAM. Run on every retry while the access point is down, that rewrote
+# the jffs2 profile every few seconds, so a power cut could leave it truncated;
+# it also persisted a rescue profile meant for one boot.
 
 PROFILE=/home/nvram/fs_config/wpa_supplicant.conf
+# A one-boot rescue profile written by the button; preferred while it exists.
+RESCUE_BOOT_PROFILE=/tmp/c220-rescue-wpa_supplicant.conf
 RUNTIME=/var/run/wpa_supplicant/wpa_supplicant.conf
 MODULE_DIR=/oem/usr/ko
 LOG_FILE=/tmp/c220-wifi.log
@@ -58,6 +66,25 @@ supplicant_running() {
     ps 2>/dev/null | grep -q '[w]pa_supplicant'
 }
 
+# The vendor connect sequence, without its copy back into NVRAM.
+connect() {
+    ifconfig wlan0 0.0.0.0
+    ifconfig wlan0 down
+    sleep 0.5
+    ifconfig wlan0 up
+    sleep 1
+    # By full command line, as the vendor script does: the process name is
+    # truncated, and only the wlan0 DHCP client is ours to stop.
+    for pid in $(ps | awk '/[w]pa_supplicant/ || /[u]dhcpc -i wlan0/ {print $1}'); do
+        kill -9 "$pid" 2>/dev/null
+    done
+    rm -f /tmp/resolv.conf
+    /usr/bin/wpa_supplicant_nl80211 -Dnl80211 -iwlan0 -c "$RUNTIME" |
+        awk '/reason=WRONG_KEY/ {print $0; fflush() }' >/tmp/wpa.log &
+    sleep 4
+    udhcpc -i wlan0 &
+}
+
 trim_log
 log_message "Wi-Fi bootstrap started"
 
@@ -70,7 +97,9 @@ while :; do
         continue
     fi
 
-    if [ -s "$PROFILE" ]; then
+    if [ -s "$RESCUE_BOOT_PROFILE" ]; then
+        source_profile=$RESCUE_BOOT_PROFILE
+    elif [ -s "$PROFILE" ]; then
         source_profile=$PROFILE
     else
         log_message "no saved Wi-Fi profile at $PROFILE; waiting for provisioning"
@@ -86,7 +115,7 @@ while :; do
     mkdir -p /var/run/wpa_supplicant
     cp -f "$source_profile" "$RUNTIME"
     log_message "connecting with $source_profile"
-    /home/script/wificonnect_c.sh >>"$LOG_FILE" 2>&1
+    connect >>"$LOG_FILE" 2>&1
     if wlan0_has_address; then
         log_message "wlan0 up: $(ifconfig wlan0 | awk '/inet addr/ {print $2, $4}')"
     else

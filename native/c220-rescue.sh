@@ -16,6 +16,9 @@ RESCUE_PSK_DEFAULT=12345678
 RESCUE_RUNTIME=/var/run/wpa_supplicant/wpa_supplicant.conf
 # The stored copy the Wi-Fi bootstrap reads on the next boot.
 RESCUE_STORED=/home/nvram/fs_config/wpa_supplicant.conf
+# A rescue profile for this boot only. The Wi-Fi bootstrap prefers it over the
+# stored one while it exists; /tmp is RAM, so a reboot drops it.
+RESCUE_BOOT_PROFILE=/tmp/c220-rescue-wpa_supplicant.conf
 
 # Read one key from the override file. The file is parsed, never sourced: a
 # writable NVRAM file must not be able to run commands as root.
@@ -74,7 +77,12 @@ rescue_write_profile() {
     } >"$RESCUE_RUNTIME" || return 1
     if [ "$persist" = 1 ]; then
         mkdir -p /home/nvram/fs_config || return 1
-        cp -f "$RESCUE_RUNTIME" "$RESCUE_STORED" || return 1
+        # Written beside the target and renamed, so a power cut leaves either the
+        # old profile or the new one, never an empty file.
+        cp -f "$RESCUE_RUNTIME" "$RESCUE_STORED.tmp" || return 1
+        mv -f "$RESCUE_STORED.tmp" "$RESCUE_STORED" || return 1
+    else
+        cp -f "$RESCUE_RUNTIME" "$RESCUE_BOOT_PROFILE" || return 1
     fi
     return 0
 }

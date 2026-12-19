@@ -49,8 +49,10 @@ trigger_rescue() {
         log_message "dry run: would join the rescue network and open the shell"
         return 0
     fi
-    if rescue_write_profile 1; then
-        log_message "rescue profile for $(rescue_ssid) written; joining it"
+    # Runtime only: a reboot returns to the stored network, so an accidental
+    # press cannot move a working camera off its LAN for good.
+    if rescue_write_profile 0; then
+        log_message "rescue profile for $(rescue_ssid) written for this boot; joining it"
     else
         log_message "could not write the rescue profile"
         return 1

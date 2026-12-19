@@ -50,6 +50,19 @@ check "cargo clippy" cargo clippy --workspace --all-targets -- -D warnings
 check "cargo clippy (engine, $TARGET hardware)" cargo clippy -p c220-media-engine \
     --target "$TARGET" --release --lib --bins --examples --features hardware -- -D warnings
 
+step "shell scripts"
+# The camera scripts run under BusyBox ash and are the recovery path, so they are
+# checked as POSIX sh. Excluded on purpose: SC1007 is the `CDPATH= cd` idiom,
+# SC1090 the deliberate sourcing of a runtime path, SC3045 `ulimit -c`, which
+# BusyBox supports.
+if command -v shellcheck >/dev/null 2>&1; then
+    check "shellcheck" shellcheck -s sh -S warning -e SC1007,SC1090,SC3045 \
+        native/*.sh native/factory-bootstrap/*.sh
+else
+    printf 'shellcheck: FAILED (not installed; nix develop provides it)\n'
+    failed=$((failed + 1))
+fi
+
 step "dependencies"
 if command -v cargo-deny >/dev/null 2>&1; then
     check "cargo deny" cargo deny --log-level error check

@@ -17,9 +17,9 @@ const SERVICE_TYPE: &str = "_rtsp._tcp.local.";
 /// only browses the network has something to work with.
 const STREAM_PATH: &str = "/live";
 
-/// TXT key stating that this service is encrypted. The camera speaks TLS 1.3 on
-/// this port and plaintext RTSP is retired, so a client that reads only the TXT
-/// records is told rather than left to discover it.
+/// TXT key stating whether this service is encrypted, so a client that reads only
+/// the TXT records is told rather than left to discover it. It is `1` for RTSPS
+/// and `0` only in the plaintext bring-up mode.
 const TLS_KEY: &str = "tls";
 
 /// TXT key naming the stream path.
@@ -45,7 +45,12 @@ pub struct Advertisement {
 /// Errors are reported to the caller rather than raised as a failure to serve: a
 /// camera that cannot advertise is still a working camera, and discovery is not
 /// worth refusing a connection over.
-pub fn advertise(host_label: &str, port: u16, addresses: &[String]) -> io::Result<Advertisement> {
+pub fn advertise(
+    host_label: &str,
+    port: u16,
+    tls: bool,
+    addresses: &[String],
+) -> io::Result<Advertisement> {
     let daemon = ServiceDaemon::new()
         .map_err(|error| io::Error::other(format!("mDNS responder could not start: {error}")))?;
 
@@ -57,7 +62,10 @@ pub fn advertise(host_label: &str, port: u16, addresses: &[String]) -> io::Resul
         &format!("{host_label}.local."),
         addresses,
         port,
-        &[(TLS_KEY, "1"), (PATH_KEY, STREAM_PATH)][..],
+        &[
+            (TLS_KEY, if tls { "1" } else { "0" }),
+            (PATH_KEY, STREAM_PATH),
+        ][..],
     )
     .map_err(|error| io::Error::other(format!("mDNS service was rejected: {error}")))?
     .enable_addr_auto();

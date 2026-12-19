@@ -244,40 +244,6 @@ async fn run_firmware() -> Result<(), Box<dyn Error + Send + Sync>> {
         tracing::warn!("HTTP Digest credentials are not configured; control API is anonymous");
     }
 
-    // The configuration is valid at this point, so the camera is going to serve.
-    // Publish its name in the background: the address may not exist yet, and the
-    // services must not wait for one. A failure is reported and shrugged off -
-    // discovery must never be the reason a camera refuses to work.
-    let discovery_host = host_label.clone();
-    let discovery_port = rtsps_port.max(rtsp_port);
-    tokio::spawn(async move {
-        let mut waited = Duration::ZERO;
-        let mut addresses = addresses_now();
-        while addresses.is_empty() && waited < DISCOVERY_ADDRESS_WAIT {
-            tokio::time::sleep(DISCOVERY_ADDRESS_POLL).await;
-            waited += DISCOVERY_ADDRESS_POLL;
-            addresses = addresses_now();
-        }
-        if addresses.is_empty() {
-            tracing::warn!("no address yet; advertising the name without one");
-        }
-        match discovery::advertise(&discovery_host, discovery_port, &addresses) {
-            Ok(advertisement) => {
-                tracing::info!(
-                    name = %format!("{discovery_host}.local"),
-                    addresses = %addresses.join(", "),
-                    "answering mDNS queries for this name"
-                );
-                // Held for the lifetime of the process: dropping it withdraws the
-                // service, and this task has nothing else to do.
-                let _advertisement = advertisement;
-                std::future::pending::<()>().await
-            }
-            Err(error) => {
-                tracing::warn!(%error, "mDNS advertisement unavailable; use the address instead")
-            }
-        }
-    });
     let lockout = Arc::new(Lockout::new());
     let audio_enabled = audio_enabled();
     let mut rtsp_config = RtspServerConfig::new(bind_address);
@@ -296,6 +262,13 @@ async fn run_firmware() -> Result<(), Box<dyn Error + Send + Sync>> {
         tracing::info!(port = rtsps_port, "RTSPS service listening");
     }
 
+    // Bind before advertising: RTSP_BIND_ADDRESS may override RTSP_PORT,
+    // including asking the kernel to choose a free port.
+    let endpoint = stream_endpoint(&rtsp, rtsp_port, rtsps_port);
+    if let Some((scheme, port)) = endpoint {
+        advertise_stream(host_label, port, scheme == "rtsps");
+    }
+
     let control_address = std::env::var(CONTROL_BIND_ADDRESS_ENV)
         .unwrap_or_else(|_| format!("0.0.0.0:{}", control::DEFAULT_CONTROL_PORT))
         .parse::<SocketAddr>()?;
@@ -312,6 +285,7 @@ async fn run_firmware() -> Result<(), Box<dyn Error + Send + Sync>> {
     control_config.auth = http_auth;
     control_config.lockout = lockout;
     control_config.tls_acceptor = if api_tls { tls_acceptor } else { None };
+    control_config.stream_endpoint = endpoint;
     if control_tls_enabled && control_config.auth.is_some() && rtsps_port != 0 {
         let username = std::env::var(HTTP_USERNAME_ENV)?;
         let password = security::secret_file(HTTP_PASSWORD_FILE_ENV)?
@@ -408,6 +382,61 @@ fn audio_enabled() -> bool {
         );
     }
     Path::new(STANDALONE_AUDIO_MARKER).is_file()
+}
+
+fn stream_endpoint(
+    rtsp: &RtspServer,
+    rtsp_port: u16,
+    rtsps_port: u16,
+) -> Option<(&'static str, u16)> {
+    if rtsps_port != 0 {
+        Some(("rtsps", rtsps_port))
+    } else if rtsp_port != 0 {
+        Some(("rtsp", rtsp.local_addr().port()))
+    } else {
+        None
+    }
+}
+
+#[tokio::test]
+async fn stream_endpoint_uses_the_bound_port_only_when_plaintext_is_enabled() {
+    let server = RtspServer::start(RtspServerConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+    let bound = server.local_addr().port();
+    assert_ne!(bound, 0);
+    assert_eq!(stream_endpoint(&server, 554, 0), Some(("rtsp", bound)));
+    assert_eq!(stream_endpoint(&server, 554, 322), Some(("rtsps", 322)));
+    assert_eq!(stream_endpoint(&server, 0, 0), None);
+}
+
+fn advertise_stream(discovery_host: String, discovery_port: u16, discovery_tls: bool) {
+    tokio::spawn(async move {
+        let mut waited = Duration::ZERO;
+        let mut addresses = addresses_now();
+        while addresses.is_empty() && waited < DISCOVERY_ADDRESS_WAIT {
+            tokio::time::sleep(DISCOVERY_ADDRESS_POLL).await;
+            waited += DISCOVERY_ADDRESS_POLL;
+            addresses = addresses_now();
+        }
+        if addresses.is_empty() {
+            tracing::warn!("no address yet; advertising the name without one");
+        }
+        match discovery::advertise(&discovery_host, discovery_port, discovery_tls, &addresses) {
+            Ok(advertisement) => {
+                tracing::info!(
+                    name = %format!("{discovery_host}.local"),
+                    addresses = %addresses.join(", "),
+                    "answering mDNS queries for this name"
+                );
+                // Held for the lifetime of the process: dropping it withdraws the
+                // service, and this task has nothing else to do.
+                let _advertisement = advertisement;
+                std::future::pending::<()>().await
+            }
+            Err(error) => {
+                tracing::warn!(%error, "mDNS advertisement unavailable; use the address instead")
+            }
+        }
+    });
 }
 
 /// The camera's current addresses as strings, for the mDNS advertisement.

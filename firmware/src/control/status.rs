@@ -26,6 +26,15 @@ pub(crate) async fn status_response(inner: &Arc<ControlInner>) -> Vec<u8> {
         2 => false,
         _ => inner.media.night_vision().unwrap_or(false),
     };
+    // Reported from what is actually configured, so an integration reading this
+    // after a port change or in plaintext bring-up is not sent somewhere wrong.
+    let host = security::host_label("HOST_NAME", "c220")
+        .map(|label| format!("{label}.local"))
+        .unwrap_or_else(|_| "c220.local".to_string());
+    let rtsp = inner
+        .stream_endpoint
+        .map(|(scheme, port)| format!(r#""rtsp":"{scheme}://{host}:{port}/live","#))
+        .unwrap_or_default();
     let (total_kb, free_kb, available_kb, cached_kb) = memory_kb();
     let uptime = uptime_seconds();
     let temperature = temperature_celsius();
@@ -34,7 +43,7 @@ pub(crate) async fn status_response(inner: &Arc<ControlInner>) -> Vec<u8> {
     // geometry and the engine's readiness rather than from a stats counter this
     // firmware does not have.
     let mut payload = format!(
-        r#"{{"status":"{}","ready":{},"stream":{{"active":{},"resolution":"2304x1296","codec":"H265","uptime_sec":{uptime}}},"endpoints":{{"rtsp":"rtsps://{host}:322/live","api":"https://{host}:8080"}},"ptz":{{"pan":{},"tilt":{}}},"speaker":{{"active":{},"ready":true,"volume":{volume}}},"night_vision":{{"active":{},"mode":"{mode_name}"}},"memory":{{"total_kb":{total_kb},"free_kb":{free_kb},"available_kb":{available_kb},"cached_kb":{cached_kb}}},"api_tls":{{"enabled":true}}"#,
+        r#"{{"status":"{}","ready":{},"stream":{{"active":{},"resolution":"2304x1296","codec":"H265","uptime_sec":{uptime}}},"endpoints":{{{rtsp}"api":"{api_scheme}://{host}:{api_port}"}},"ptz":{{"pan":{},"tilt":{}}},"speaker":{{"active":{},"ready":true,"volume":{volume}}},"night_vision":{{"active":{},"mode":"{mode_name}"}},"memory":{{"total_kb":{total_kb},"free_kb":{free_kb},"available_kb":{available_kb},"cached_kb":{cached_kb}}},"api_tls":{{"enabled":{api_tls}}}"#,
         if ready { "streaming" } else { "starting" },
         ready,
         ready,
@@ -42,9 +51,11 @@ pub(crate) async fn status_response(inner: &Arc<ControlInner>) -> Vec<u8> {
         tilt_of(&position),
         talkback.contains(r#""talking":true"#),
         night_vision,
-        host = security::host_label("HOST_NAME", "c220")
-            .map(|label| format!("{label}.local"))
-            .unwrap_or_else(|_| "c220.local".to_string()),
+        host = host,
+        rtsp = rtsp,
+        api_scheme = if inner.api_tls { "https" } else { "http" },
+        api_port = inner.api_port,
+        api_tls = inner.api_tls,
     );
     if let Some(temperature) = temperature {
         payload.push_str(&format!(r#","temperature_c":{temperature}"#));

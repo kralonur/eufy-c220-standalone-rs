@@ -185,6 +185,9 @@ pub struct ControlServerConfig {
     pub tls_acceptor: Option<TlsAcceptor>,
     /// Optional ONVIF WS-Security adapter, exposed only on authenticated TLS.
     pub onvif: Option<Arc<OnvifService>>,
+    /// The stream URL `/status` reports, without the host: scheme, port and
+    /// path. `None` when no stream is served.
+    pub stream_endpoint: Option<(&'static str, u16)>,
 }
 
 impl std::fmt::Debug for ControlServerConfig {
@@ -207,6 +210,7 @@ impl ControlServerConfig {
             lockout: Arc::new(Lockout::new()),
             tls_acceptor: None,
             onvif: None,
+            stream_endpoint: None,
         }
     }
 }
@@ -248,6 +252,7 @@ impl ControlServer {
             io::Error::other(format!("control server requires a Tokio runtime: {error}"))
         })?;
         let maintenance_available = config.tls_acceptor.is_some() && config.auth.is_some();
+        let api_tls = config.tls_acceptor.is_some();
         let tls_acceptor = config.tls_acceptor;
         // The writer task owns the speaker's pacing; the handlers only enqueue.
         let (audio_tx, mut audio_rx) = mpsc::channel::<SpeakerFrame>(AUDIO_QUEUE_FRAMES);
@@ -259,6 +264,9 @@ impl ControlServer {
             onvif: config.onvif,
             lockout: config.lockout,
             maintenance_available,
+            api_tls,
+            api_port: local_addr.port(),
+            stream_endpoint: config.stream_endpoint,
             maintenance_telnet_started: AtomicBool::new(false),
             centering: AtomicBool::new(false),
             active: AtomicBool::new(false),
@@ -335,6 +343,10 @@ pub(crate) struct ControlInner {
     lockout: Arc<Lockout>,
     /// The shell route is exposed only on the authenticated TLS listener.
     maintenance_available: bool,
+    /// What `/status` reports about the endpoints, from the real configuration.
+    api_tls: bool,
+    api_port: u16,
+    stream_endpoint: Option<(&'static str, u16)>,
     maintenance_telnet_started: AtomicBool,
     /// Whether a centring sweep is running. It takes about thirty seconds, so it is
     /// accepted and run outside the request that asked for it.
@@ -1078,6 +1090,48 @@ mod tests {
             .expect("control server should start");
         let response = post(server.local_addr(), "/reboot", &[]).await;
         assert!(response.starts_with("HTTP/1.1 401 Unauthorized"));
+    }
+
+    /// `/status` reports the endpoints that are configured, not fixed ones.
+    #[tokio::test]
+    async fn status_reports_the_configured_endpoints() {
+        let read = |config: ControlServerConfig| async move {
+            let server = ControlServer::start(config, MediaEngineSlot::default(), None)
+                .expect("control server should start");
+            let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+            socket
+                .write_all(b"GET /status HTTP/1.1\r\nHost: camera\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            (
+                server.local_addr().port(),
+                String::from_utf8(response).unwrap(),
+            )
+        };
+        let mut config = ControlServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        config.stream_endpoint = Some(("rtsps", 8322));
+        let (port, body) = read(config).await;
+        assert!(
+            body.contains(r#""rtsp":"rtsps://c220.local:8322/live""#),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(r#""api":"http://c220.local:{port}""#)),
+            "{body}"
+        );
+        assert!(body.contains(r#""api_tls":{"enabled":false}"#), "{body}");
+
+        let (_, body) = read(ControlServerConfig::new(SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        ))))
+        .await;
+        assert!(
+            !body.contains(r#""rtsp":"#),
+            "no stream is configured: {body}"
+        );
     }
 
     /// A browser's cross-site POST must be refused before its credentials are even

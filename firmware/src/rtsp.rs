@@ -155,8 +155,12 @@ const DEFAULT_H264_PROFILE_LEVEL_ID: &str = "42e01f";
 /// Initial deterministic RTP SSRC. Each client receives a distinct value.
 const FIRST_RTP_SSRC: u32 = 0xc220_0001;
 
-/// Methods implemented by the camera-local RTSP endpoint.
-const SUPPORTED_METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, GET_PARAMETER, TEARDOWN";
+/// Methods implemented by the camera-local RTSP endpoint, as `Public:` lists them.
+/// It must name exactly what `request::method_supported` accepts; a test holds
+/// the two together, so a client choosing its keepalive from this list is never
+/// told about a method that is refused or left unaware of one that is served.
+const SUPPORTED_METHODS: &str =
+    "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER, TEARDOWN";
 
 /// Server name included in responses generated outside the session engine.
 const RTSP_SERVER_NAME: &str = "c220-firmware";
@@ -1690,6 +1694,69 @@ mod tests {
             .expect("PLAY should receive RTP");
         assert_eq!(interleaved_header[0], b'$');
         assert_eq!(interleaved_header[1], 4);
+        let length = u16::from_be_bytes([interleaved_header[2], interleaved_header[3]]);
+        let mut payload = vec![0_u8; usize::from(length)];
+        socket.read_exact(&mut payload).await.expect("RTP payload");
+
+        // Keepalives on the session: both parameter methods must be answered, as
+        // `Public:` says they are. Media is flowing now, so each response may
+        // follow interleaved frames, which are skipped.
+        for (cseq, name) in [(7, "GET_PARAMETER"), (8, "SET_PARAMETER")] {
+            let request = format!(
+                "{name} rtsp://127.0.0.1/live RTSP/1.0\r\nCSeq: {cseq}\r\nSession: {session}\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let response = response_after_interleaved(&mut socket).await;
+            assert!(
+                response.starts_with("RTSP/1.0 200 OK"),
+                "{name}: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_lists_exactly_the_methods_served() {
+        let advertised: Vec<&str> = SUPPORTED_METHODS.split(", ").collect();
+        for method in [
+            Method::Options,
+            Method::Describe,
+            Method::Setup,
+            Method::Play,
+            Method::Pause,
+            Method::GetParameter,
+            Method::SetParameter,
+            Method::Teardown,
+            Method::Announce,
+            Method::Record,
+            Method::Redirect,
+            Method::PlayNotify,
+        ] {
+            let name = request::method_name(&method);
+            assert_eq!(
+                advertised.contains(&name.as_str()),
+                request::method_supported(&method),
+                "{name}: Public: and the dispatcher disagree"
+            );
+        }
+    }
+
+    /// The next RTSP response, skipping any `$`-framed interleaved packets
+    /// before it (counting the `$` header already read).
+    async fn response_after_interleaved(socket: &mut tokio::net::TcpStream) -> String {
+        loop {
+            let mut first = [0_u8; 1];
+            socket.read_exact(&mut first).await.expect("byte");
+            if first[0] != b'$' {
+                return format!("{}{}", char::from(first[0]), read_response(socket).await);
+            }
+            let mut header = [0_u8; 3];
+            socket.read_exact(&mut header).await.expect("frame header");
+            let mut payload = vec![0_u8; usize::from(u16::from_be_bytes([header[1], header[2]]))];
+            socket
+                .read_exact(&mut payload)
+                .await
+                .expect("frame payload");
+        }
     }
 
     async fn read_response(socket: &mut tokio::net::TcpStream) -> String {

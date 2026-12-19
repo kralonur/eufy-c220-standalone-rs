@@ -2,16 +2,7 @@ use super::*;
 
 #[test]
 fn topic_prefixes_are_plain_topic_levels() {
-    // SAFETY: test-only environment mutation, serialised by the lock that every
-    // test changing this crate's environment takes.
-    let _guard = crate::security::ENV_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let check = |value: &str| {
-        // SAFETY: as above; the lock is held for the whole closure's use.
-        unsafe { std::env::set_var("C220_TEST_PREFIX", value) };
-        topic_prefix("C220_TEST_PREFIX", "default")
-    };
+    let check = |value: &str| parse_topic_prefix("C220_TEST_PREFIX", "default", Some(value));
     for good in ["eufy_c220", "home/cams/front-door", "a.b", "  padded  "] {
         assert!(check(good).is_ok(), "rejected {good:?}");
     }
@@ -21,10 +12,8 @@ fn topic_prefixes_are_plain_topic_levels() {
         assert!(check(bad).is_err(), "accepted {bad:?}");
     }
     assert_eq!(check("  padded  ").unwrap(), "padded");
-    // SAFETY: as above.
-    unsafe { std::env::remove_var("C220_TEST_PREFIX") };
     assert_eq!(
-        topic_prefix("C220_TEST_PREFIX", "default").unwrap(),
+        parse_topic_prefix("C220_TEST_PREFIX", "default", None).unwrap(),
         "default"
     );
 }

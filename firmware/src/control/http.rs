@@ -73,6 +73,7 @@ pub(super) async fn read_request(stream: &mut ControlStream) -> io::Result<HttpR
     let mut authorization = None;
     let mut origin = None;
     let mut host = None;
+    let mut expect_continue = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Err(io::Error::new(
@@ -99,6 +100,8 @@ pub(super) async fn read_request(stream: &mut ControlStream) -> io::Result<HttpR
             origin = Some(value.trim().to_string());
         } else if name.eq_ignore_ascii_case("host") {
             host = Some(value.trim().to_string());
+        } else if name.eq_ignore_ascii_case("expect") {
+            expect_continue = value.trim().eq_ignore_ascii_case("100-continue");
         } else if name.eq_ignore_ascii_case("transfer-encoding") && !value.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -122,6 +125,14 @@ pub(super) async fn read_request(stream: &mut ControlStream) -> io::Result<HttpR
         ));
     }
     let body_len = body.len();
+    // A client holding its body back for the interim answer would otherwise wait
+    // out its own timeout on every request (curl's default is a second), or give
+    // up. This changes nothing about what is accepted: the body was always read
+    // before authorization, within the limit above, and still is.
+    if expect_continue && body_len < content_length {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        stream.flush().await?;
+    }
     body.resize(content_length, 0);
     stream.read_exact(&mut body[body_len..]).await?;
 

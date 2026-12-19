@@ -136,7 +136,11 @@ impl MqttConfig {
 /// level or surrounding `/` would publish to topics the broker refuses - failing
 /// the session every reconnect - and a `"` would break every discovery document.
 fn topic_prefix(variable: &str, default: &str) -> io::Result<String> {
-    let Some(value) = environment(variable)? else {
+    parse_topic_prefix(variable, default, environment(variable)?.as_deref())
+}
+
+fn parse_topic_prefix(variable: &str, default: &str, value: Option<&str>) -> io::Result<String> {
+    let Some(value) = value else {
         return Ok(default.to_string());
     };
     let value = value.trim();

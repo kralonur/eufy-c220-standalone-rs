@@ -372,8 +372,52 @@ impl ControlInner {
     }
 }
 
+/// Connections currently open per client address, bounded by
+/// [`security::MAX_CONTROL_CONNECTIONS_PER_ADDRESS`].
+#[derive(Default)]
+struct PerAddress(Mutex<std::collections::HashMap<std::net::IpAddr, usize>>);
+
+/// One admitted connection's share of [`PerAddress`]; released on drop.
+struct AddressPermit {
+    table: Arc<PerAddress>,
+    address: std::net::IpAddr,
+}
+
+impl PerAddress {
+    fn admit(table: &Arc<Self>, address: std::net::IpAddr) -> Option<AddressPermit> {
+        let address = address.to_canonical();
+        let mut counts = table.0.lock().unwrap_or_else(|error| error.into_inner());
+        let count = counts.entry(address).or_default();
+        if *count >= security::MAX_CONTROL_CONNECTIONS_PER_ADDRESS {
+            return None;
+        }
+        *count += 1;
+        Some(AddressPermit {
+            table: Arc::clone(table),
+            address,
+        })
+    }
+}
+
+impl Drop for AddressPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .table
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = counts.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.address);
+            }
+        }
+    }
+}
+
 async fn accept_loop(listener: TcpListener, inner: Arc<ControlInner>, tls: Option<TlsAcceptor>) {
     let connections = Arc::new(Semaphore::new(security::MAX_CONTROL_CONNECTIONS));
+    let per_address = Arc::new(PerAddress::default());
     let mut shutdown = inner.shutdown.clone();
     loop {
         tokio::select! {
@@ -382,6 +426,9 @@ async fn accept_loop(listener: TcpListener, inner: Arc<ControlInner>, tls: Optio
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { break };
                 let Ok(local) = stream.local_addr() else { continue; };
+                let Some(address_permit) = PerAddress::admit(&per_address, peer.ip()) else {
+                    continue;
+                };
                 let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                     continue;
                 };
@@ -389,6 +436,7 @@ async fn accept_loop(listener: TcpListener, inner: Arc<ControlInner>, tls: Optio
                 let acceptor = tls.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _address_permit = address_permit;
                     let mut shutdown = client_inner.shutdown.clone();
                     let session = async {
                         match acceptor {
@@ -1072,10 +1120,20 @@ mod tests {
         assert!(maintenance_listener_is_up(bound_port).await);
         drop(listener);
 
-        let free = StdTcpListener::bind(("127.0.0.1", 0)).expect("test listener");
-        let free_port = free.local_addr().expect("bound address").port();
-        drop(free);
-        assert!(!maintenance_listener_is_up(free_port).await);
+        // A released port can be handed to another test of a concurrent run before
+        // it is probed. A probe that wrongly answers "up" does so on every port, so
+        // one fresh port reported free is enough to show it tells them apart.
+        let mut told_apart = false;
+        for _ in 0..5 {
+            let free = StdTcpListener::bind(("127.0.0.1", 0)).expect("test listener");
+            let free_port = free.local_addr().expect("bound address").port();
+            drop(free);
+            if !maintenance_listener_is_up(free_port).await {
+                told_apart = true;
+                break;
+            }
+        }
+        assert!(told_apart, "the probe reported a free port as listening");
     }
 
     #[tokio::test]
@@ -1252,5 +1310,51 @@ mod tests {
         assert_eq!(pcm_record.kind, RecordKind::SPEAKER_PCM);
         assert!(pcm_record.keyframe);
         assert_eq!(pcm_record.payload, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_client_waiting_for_continue_is_told_to_send_its_body() {
+        // A client that holds its body back behind `Expect: 100-continue` must be
+        // answered before it sends it, or each talkback chunk stalls on its timeout.
+        let (mut companion, daemon) = UnixStream::pair().expect("Unix pair should create");
+        let slot = MediaEngineSlot::default();
+        slot.set(MediaEngineHandle::from_socket_for_test(daemon))
+            .expect("media handle should publish");
+        let server = ControlServer::start(
+            ControlServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0))),
+            slot,
+            None,
+        )
+        .expect("control server should start");
+        let response = post(server.local_addr(), "/talkback/start", &[]).await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        companion
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let start = read_record(&mut companion).unwrap().unwrap();
+        assert_eq!(start.kind, RecordKind::SPEAKER_CLEAR);
+        let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+        socket
+            .write_all(
+                b"POST /talkback/pcm HTTP/1.1\r\nHost: camera\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut received = vec![0_u8; interim.len()];
+        tokio::time::timeout(Duration::from_millis(500), socket.read_exact(&mut received))
+            .await
+            .expect("the interim answer should come before the body is sent")
+            .unwrap();
+        assert_eq!(received, interim);
+        socket.write_all(&[3, 4]).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
+            .await
+            .expect("the response should follow the body")
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        let record = read_record(&mut companion).unwrap().unwrap();
+        assert_eq!(record.payload, vec![3, 4]);
     }
 }

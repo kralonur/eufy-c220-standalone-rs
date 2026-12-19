@@ -22,6 +22,11 @@ const INSECURE_SECRET_MODE_BITS: u32 = 0o077;
 /// handshakes: eight concurrent API requests leave room for polling and controls.
 pub(crate) const MAX_CONTROL_CONNECTIONS: usize = 8;
 
+/// Most of that budget one address may hold, so a single LAN host reconnecting
+/// in a loop cannot shut Home Assistant out of the API. Half the budget leaves
+/// room for an integration's polling and a dashboard at the same time.
+pub(crate) const MAX_CONTROL_CONNECTIONS_PER_ADDRESS: usize = 4;
+
 /// One camera-side consumer across RTSP/RTSPS, including pre-auth/TLS work.
 /// MediaMTX owns this connection and handles downstream viewer fan-out.
 pub(crate) const MAX_RTSP_CONNECTIONS: usize = 1;
@@ -39,8 +44,20 @@ pub fn load_digest_auth(
     username_variable: &str,
     password_file_variable: &str,
 ) -> io::Result<Option<Arc<DigestAuth>>> {
-    let username = env_string(username_variable)?;
-    let password_file = env_string(password_file_variable)?;
+    digest_credentials(
+        username_variable,
+        password_file_variable,
+        env_string(username_variable)?,
+        env_string(password_file_variable)?,
+    )
+}
+
+fn digest_credentials(
+    username_variable: &str,
+    password_file_variable: &str,
+    username: Option<String>,
+    password_file: Option<String>,
+) -> io::Result<Option<Arc<DigestAuth>>> {
     match (username, password_file) {
         (None, None) => Ok(None),
         (Some(username), Some(password_file)) => {
@@ -153,15 +170,12 @@ fn read_secret_file(path: &str, variable: &str) -> io::Result<Zeroizing<String>>
 /// rather than passed through. A trailing `.local` is accepted and ignored, so
 /// `c220` and `c220.local` mean the same camera to whoever writes the config.
 pub fn host_label(variable: &str, default: &str) -> io::Result<String> {
-    let raw = match std::env::var(variable) {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => return Ok(default.to_string()),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{variable} is not valid UTF-8"),
-            ));
-        }
+    parse_host_label(variable, default, env_string(variable)?.as_deref())
+}
+
+fn parse_host_label(variable: &str, default: &str, raw: Option<&str>) -> io::Result<String> {
+    let Some(raw) = raw else {
+        return Ok(default.to_string());
     };
     let value = raw.trim().to_ascii_lowercase();
     if value.is_empty() {
@@ -233,25 +247,14 @@ pub fn path(variable: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Serialises the tests that change this process's environment.
-#[cfg(test)]
-pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn unset_credentials_leave_auth_disabled() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        // SAFETY: tests serialize environment mutation; no other test can observe
-        // these temporary values while the lock is held.
-        unsafe {
-            std::env::remove_var("C220_TEST_USER");
-            std::env::remove_var("C220_TEST_PASSWORD_FILE");
-        }
         assert!(
-            load_digest_auth("C220_TEST_USER", "C220_TEST_PASSWORD_FILE")
+            digest_credentials("USER", "FILE", None, None)
                 .unwrap()
                 .is_none()
         );
@@ -259,22 +262,14 @@ mod tests {
 
     #[test]
     fn partial_credentials_are_rejected() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        // SAFETY: tests serialize environment mutation; no other test can observe
-        // these temporary values while the lock is held.
-        unsafe {
-            std::env::set_var("C220_TEST_USER", "camera");
-            std::env::remove_var("C220_TEST_PASSWORD_FILE");
-        }
-        let error = match load_digest_auth("C220_TEST_USER", "C220_TEST_PASSWORD_FILE") {
-            Ok(_) => panic!("partial credentials must fail"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("configured together"));
-        // SAFETY: the same lock protects cleanup from concurrent environment
-        // readers.
-        unsafe {
-            std::env::remove_var("C220_TEST_USER");
+        for (user, file) in [
+            (Some("camera".into()), None),
+            (None, Some("/secret".into())),
+        ] {
+            let error = digest_credentials("USER", "FILE", user, file)
+                .err()
+                .expect("partial credentials");
+            assert!(error.to_string().contains("configured together"));
         }
     }
 
@@ -282,7 +277,6 @@ mod tests {
     /// names, where it cannot be verified and cannot be fixed without reissuing.
     #[test]
     fn host_labels_are_validated_before_they_reach_a_certificate() {
-        let _guard = ENV_LOCK.lock().unwrap();
         let variable = "C220_TEST_HOST_NAME";
         let cases = [
             ("c220", Some("c220")),
@@ -298,21 +292,15 @@ mod tests {
             (&"a".repeat(64), None),
         ];
         for (input, expected) in cases {
-            // SAFETY: tests serialize environment mutation; no other test can
-            // observe these temporary values while the lock is held.
-            unsafe { std::env::set_var(variable, input) };
-            let result = host_label(variable, "c220").ok();
+            let result = parse_host_label(variable, "c220", Some(input)).ok();
             assert_eq!(
                 result.as_deref(),
                 expected,
                 "input {input:?} should be {expected:?}"
             );
         }
-        // SAFETY: still under ENV_LOCK, so no other test reads or writes the
-        // environment concurrently.
-        unsafe { std::env::remove_var(variable) };
         assert_eq!(
-            host_label(variable, "c220").expect("an unset name uses the default"),
+            parse_host_label(variable, "c220", None).expect("an unset name uses the default"),
             "c220"
         );
     }

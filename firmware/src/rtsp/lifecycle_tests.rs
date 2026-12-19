@@ -4,6 +4,20 @@ use super::*;
 // plaintext socket instead of leaving an unreachable background accept task.
 #[tokio::test]
 async fn failed_tls_startup_releases_plaintext_listener() {
+    // The plaintext port is chosen free and then released for the server to bind,
+    // so another test in a concurrent run can be handed the same ephemeral port
+    // between this test's checks. A genuine leak fails every attempt; a port taken
+    // by someone else does not repeat, so the scenario is retried on a fresh port.
+    for _ in 0..5 {
+        if tls_failure_releases_plaintext_port() {
+            return;
+        }
+    }
+    panic!("failed startup must release plaintext port");
+}
+
+/// One attempt: whether the plaintext port could be bound again afterwards.
+fn tls_failure_releases_plaintext_port() -> bool {
     let plaintext = StdTcpListener::bind(("127.0.0.1", 0)).expect("reserve plaintext address");
     let address = plaintext.local_addr().expect("plaintext address");
     drop(plaintext);
@@ -26,7 +40,7 @@ async fn failed_tls_startup_releases_plaintext_listener() {
             .kind(),
         io::ErrorKind::AddrInUse
     );
-    StdTcpListener::bind(address).expect("failed startup must release plaintext port");
+    StdTcpListener::bind(address).is_ok()
 }
 
 // A stop request made before the accept task's first poll must be retained.

@@ -36,6 +36,10 @@ grep -q '^/dev/block/by-name/nvram /home/nvram jffs2 rw,' /proc/mounts
 [ "$(md5 "$ROOT/write.img")" = "$WRITE_MD5" ]
 [ "$(wc -c <"$ROOT/write.img")" -eq "$WRITE_BYTES" ]
 [ "$WRITE_BYTES" -le 4915200 ]
+[ "$VERIFY_BLOCKS" -gt 0 ]
+[ "$VERIFY_BYTES" -eq "$((VERIFY_BLOCKS * 65536))" ]
+[ "$WRITE_BLOCKS" -eq "$((VERIFY_BLOCKS + 1))" ]
+[ "$WRITE_BYTES" -eq "$((WRITE_BLOCKS * 65536))" ]
 [ "$(df -k /tmp | awk 'END{print $4}')" -ge 8192 ]
 md5sum -c "$ROOT/owner.before.md5" >"$ROOT/owner.preflight.log"
 md5sum -c "$ROOT/protected.before.md5" >"$ROOT/protected.preflight.log"

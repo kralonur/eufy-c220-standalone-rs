@@ -134,8 +134,7 @@ class Shell:
                 chunk = self.socket.recv(65536)
             except socket.timeout:
                 continue
-            if not chunk:
-                break
+            require(chunk, "maintenance shell disconnected")
             collected += self._strip_telnet(chunk)
             if any(needle in collected for needle in needles):
                 break
@@ -183,7 +182,8 @@ class Shell:
         for index in range(0, len(encoded), 32768):
             self.socket.sendall(encoded[index:index + 32768])
         result = self._read_until((b"C220_UPLOAD_DONE0:",), time.time() + 120)
-        result += self._read_until((b"\n",), time.time() + 5)
+        if b"\n" not in result.split(b"C220_UPLOAD_DONE0:")[-1]:
+            result += self._read_until((b"\n",), time.time() + 5)
         text = result.decode(errors="replace")
         require("C220_UPLOAD_DONE0:0" in text and md5(data) in text,
                 "upload incomplete or corrupted: " + path)
@@ -197,6 +197,8 @@ class Shell:
 class Work:
     def __init__(self, root: Path, camera: str | None):
         self.root = root
+        # The basename becomes part of the camera's shell commands.
+        require(re.fullmatch(r"[a-zA-Z0-9_.-]+", root.name), "unsafe work directory name")
         require((root / "update.json").is_file(), f"{root} is not an initialised work directory")
         self.config = read_json(root / "update.json")
         self.camera = camera or self.config.get("camera")
@@ -276,6 +278,8 @@ def step_init(args) -> None:
 
 def step_backup(work: Work) -> None:
     expected = work.config["expected"]
+    for name in ("mtd6-home-before.bin", "mtd7-nvram-before.private.bin", "backup.json"):
+        require(not work.path(name).exists(), "backup already started; use a fresh work directory")
     q = work.shell()
     try:
         boot = q.run("cat /proc/sys/kernel/random/boot_id")
@@ -324,11 +328,11 @@ def step_backup(work: Work) -> None:
                     checks.append(md5(archive.extractfile(member).read()) + "  /home/nvram/" + name)
         require(checks, "no owner files to guard")
         work.path("owner-before-checks.md5").write_text("\n".join(checks) + "\n")
+        require(q.run("cat /proc/sys/kernel/random/boot_id") == boot, "camera rebooted during backup")
         write_json(work.path("backup.json"), {
             "boot": boot, "remote": remote, "home_md5": md5(home), "home_sha256": sha256(home),
             "nvram_sha256": sha256(nvram), "old_firmware_md5": expected["firmware_md5"],
             "old_engine_md5": expected["engine_md5"]})
-        require(q.run("cat /proc/sys/kernel/random/boot_id") == boot, "camera rebooted during backup")
         print("PASS: full /home, NVRAM and owner backups verified off-device; "
               "flash and binaries match the expected deployment.")
     finally:
@@ -351,7 +355,18 @@ def unsquash(image: Path, into: Path) -> None:
                    check=True, stdout=subprocess.DEVNULL, preexec_fn=lambda: os.umask(0))
 
 
+def checked_backup(work: Work) -> dict:
+    backup = work.json("backup.json")
+    require(backup["remote"] == work.remote, "work directory no longer matches the backup")
+    for name, size, key in (("mtd6-home-before.bin", HOME_BYTES, "home_sha256"),
+                            ("mtd7-nvram-before.private.bin", NVRAM_BYTES, "nvram_sha256")):
+        data = work.path(name).read_bytes()
+        require(len(data) == size and sha256(data) == backup[key], f"{name} changed since backup")
+    return backup
+
+
 def step_build(work: Work, firmware: Path, engine: Path | None) -> None:
+    checked_backup(work)
     base, stage, verify = work.path("base-home"), work.path("stage"), work.path("verify")
     for tree in (base, stage, verify):
         require(not tree.exists(), f"{tree} exists; build runs once per work directory")
@@ -394,7 +409,7 @@ def step_build(work: Work, firmware: Path, engine: Path | None) -> None:
                             capture_output=True, text=True, check=True).stdout.strip()
     proof = {"source": source, "image_bytes": size, "verify_blocks": aligned // BLOCK,
              "write_blocks": len(write) // BLOCK, "padded_md5": md5(padded),
-             "padded_sha256": sha256(padded), "write_md5": md5(write),
+             "padded_sha256": sha256(padded), "write_md5": md5(write), "write_sha256": sha256(write),
              "firmware_md5": md5((stage / "c220-firmware").read_bytes()),
              "firmware_sha256": sha256((stage / "c220-firmware").read_bytes()),
              "engine_md5": md5((stage / "c220-media-engine").read_bytes()), "delta": delta}
@@ -416,8 +431,26 @@ if [ -n "$kind" ]; then printf '%s %s ' "$kind" "${directory##*/}"; awk '{print 
 done"""
 
 
+def checked_images(work: Work) -> dict:
+    meta = work.json("deployment.json")
+    write = work.path("write.img").read_bytes()
+    padded = work.path("readback.img").read_bytes()
+    require(sha256(write) == meta["write_sha256"] and md5(write) == meta["write_md5"],
+            "write.img changed since build")
+    require(sha256(padded) == meta["padded_sha256"] and md5(padded) == meta["padded_md5"],
+            "readback.img changed since build")
+    # The worker passes these counts to dd. A short write is a broken boot
+    # image even if the complete upload passed every hash check.
+    require(padded and len(padded) % BLOCK == 0 and len(write) <= HOME_BYTES
+            and write == padded + bytes(BLOCK)
+            and meta["write_blocks"] == len(write) // BLOCK
+            and meta["verify_blocks"] == len(padded) // BLOCK,
+            "inconsistent write or readback block counts")
+    return meta
+
+
 def step_stage(work: Work) -> None:
-    meta, backup = work.json("deployment.json"), work.json("backup.json")
+    meta, backup = checked_images(work), checked_backup(work)
     remote = backup["remote"]
     q = work.shell()
     try:
@@ -462,7 +495,8 @@ def step_stage(work: Work) -> None:
 
 
 def step_flash(work: Work) -> None:
-    backup = work.json("backup.json")
+    checked_images(work)
+    backup = checked_backup(work)
     remote = backup["remote"]
     q = work.shell()
     try:
@@ -514,7 +548,7 @@ def step_flash(work: Work) -> None:
 
 
 def step_reboot(work: Work) -> None:
-    backup, verified = work.json("backup.json"), work.json("flash-verified.json")
+    backup, verified = checked_backup(work), work.json("flash-verified.json")
     remote = backup["remote"]
     require(verified["byte_equal"] and verified["tail_preserved"]
             and verified["owner_protected_preserved"], "the flash was not verified")

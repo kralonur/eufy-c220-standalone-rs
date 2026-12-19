@@ -318,8 +318,12 @@ the card, check verified video/authentication and ensure port 23 is closed.
 Over the network, `native/c220-home-update.py` runs that update as separate
 guarded steps (`init`, `backup`, `build`, `stage`, `flash`, `reboot`, `verify`)
 against one private work directory per deployment, with the maintenance shell
-open. It changes only the firmware (and the engine with `--engine`), never retries
-a write or reboot, and stops with "do not reboot" on any mismatch. Its docstring
+open. Use only letters, digits, dots, underscores and hyphens in the work
+directory name. Keep the directory and backups intact throughout the update.
+It changes only the firmware (and the engine with `--engine`), **not the boot,
+Wi-Fi or recovery scripts**. To install those changes, review and package the
+full compatible tree instead. Never retry a write or reboot on a mismatch.
+The updater's docstring
 lists the steps; `--help` lists flags. It has been exercised against a simulated
 shell, not yet against a camera.
 Rehearse rescue/reset before leaving an unattended installation. There is no OTA

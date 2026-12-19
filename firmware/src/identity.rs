@@ -6,9 +6,8 @@
 //! time it needs one. Encryption stays mandatory; only the ceremony is removed.
 //!
 //! A certificate the owner installed is never touched: generation happens only
-//! when neither file exists, and a half-present pair is refused rather than
-//! replaced, because the missing half may be the one the owner is about to copy
-//! in.
+//! when neither file exists. A lone key is accepted only if the matching
+//! certificate was already staged before a power cut; neither half is replaced.
 //!
 //! Pinning is the intended client behaviour, so an existing certificate is
 //! deliberately stable: it is generated once and then left alone, even if the
@@ -17,7 +16,7 @@
 
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -49,7 +48,7 @@ const CERT_MODE: u32 = 0o644;
 
 /// What [`ensure_self_signed`] found or did.
 pub enum Outcome {
-    /// Both files already existed and were left untouched.
+    /// The existing pair was used, possibly completing a pending rename.
     Existing,
     /// A new pair was written, valid for these subject alternative names.
     Generated(Vec<String>),
@@ -73,9 +72,27 @@ pub fn ensure_self_signed(
             "certificate and key paths must be absolute",
         ));
     }
-    match (cert_file.exists(), key_file.exists()) {
+    match (cert_file.try_exists()?, key_file.try_exists()?) {
         (true, true) => return Ok(Outcome::Existing),
-        (true, false) | (false, true) => {
+        _ if cert_file == key_file || cert_file.is_symlink() || key_file.is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "identity requires two distinct regular files",
+            ));
+        }
+        (false, false) => {}
+        (has_cert, _) => {
+            // A cut between the two renames leaves a complete staged cert.
+            // rustls verifies its public key matches the installed private key.
+            let staged = temporary_path(cert_file)?;
+            if !has_cert
+                && !staged.is_symlink()
+                && staged.is_file()
+                && crate::tls::build_acceptor(&staged, key_file).is_ok()
+            {
+                std::fs::rename(staged, cert_file)?;
+                return Ok(Outcome::Existing);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -85,7 +102,6 @@ pub fn ensure_self_signed(
                 ),
             ));
         }
-        (false, false) => {}
     }
 
     let names = names_when_addressed(host_label);
@@ -171,45 +187,48 @@ fn generate_and_write(cert_file: &Path, key_file: &Path, names: &[String]) -> io
     let certificate = parameters
         .self_signed(&signing_key)
         .map_err(|error| io::Error::other(format!("signing failed: {error}")))?;
-    // The key is written first: if this fails part way, the next boot reports the
-    // half-present pair instead of starting a listener with a certificate whose
-    // key does not exist.
-    write_atomic(key_file, &signing_key.serialize_pem(), KEY_MODE)?;
-    match write_atomic(cert_file, &certificate.pem(), CERT_MODE) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = std::fs::remove_file(key_file);
-            Err(error)
-        }
+    // Finish both writes before publishing the key. The matching certificate
+    // must already be available for the next boot to finish the second rename.
+    let cert_stage = temporary_path(cert_file)?;
+    let key_stage = temporary_path(key_file)?;
+    if key_stage == cert_file || cert_stage == key_file {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "identity paths overlap staging files",
+        ));
     }
+    stage_file(&cert_stage, &certificate.pem(), CERT_MODE)?;
+    stage_file(&key_stage, &signing_key.serialize_pem(), KEY_MODE)?;
+    std::fs::rename(key_stage, key_file)?;
+    std::fs::rename(cert_stage, cert_file)
+}
+
+fn temporary_path(path: &Path) -> io::Result<PathBuf> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(
+        path.file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?,
+    );
+    name.push(".tmp");
+    Ok(path.with_file_name(name))
 }
 
 /// Write a file that must never be visible in a less restrictive state.
 ///
 /// The mode is applied as the file is created, so a private key is never briefly
 /// readable, and the content appears at its final path only once complete.
-fn write_atomic(path: &Path, contents: &str, mode: u32) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let parent = parent.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} has no parent directory", path.display()),
-        )
-    })?;
-    std::fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is not a file path", path.display()),
-            )
-        })?
-        .to_string_lossy()
-        .into_owned();
-    let temporary = parent.join(format!(".{file_name}.tmp"));
+fn stage_file(temporary: &Path, contents: &str, mode: u32) -> io::Result<()> {
+    if let Some(parent) = temporary.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // A power cut between creating the temporary file and renaming it leaves it
+    // behind. It is only ever this function's own unfinished write, and keeping it
+    // would make `create_new` fail on every later boot, so it is discarded.
+    match std::fs::remove_file(temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
 
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -217,16 +236,15 @@ fn write_atomic(path: &Path, contents: &str, mode: u32) -> io::Result<()> {
     options.mode(mode);
 
     let result = (|| -> io::Result<()> {
-        let mut file = options.open(&temporary)?;
+        let mut file = options.open(temporary)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         #[cfg(unix)]
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        drop(file);
-        std::fs::rename(&temporary, path)
+        Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(temporary);
     }
     result
 }
@@ -234,7 +252,6 @@ fn write_atomic(path: &Path, contents: &str, mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// A directory that only this test uses, removed when the guard drops.
     struct Scratch(PathBuf);
@@ -313,6 +330,45 @@ mod tests {
                 & 0o777,
             KEY_MODE
         );
+    }
+
+    /// A temporary file left by a power cut mid-write must not block generation on
+    /// every later boot.
+    #[test]
+    fn a_stale_temporary_file_does_not_block_generation() {
+        let scratch = Scratch::new("stale");
+        let cert = scratch.0.join("cert.pem");
+        let key = scratch.0.join("key.pem");
+        std::fs::write(scratch.0.join(".key.pem.tmp"), "partial").expect("stale file");
+        std::fs::write(scratch.0.join(".cert.pem.tmp"), "partial").expect("stale file");
+
+        let outcome = ensure_self_signed(&cert, &key, "c220").expect("generation should succeed");
+
+        assert!(matches!(outcome, Outcome::Generated(_)));
+        assert!(cert.exists() && key.exists());
+        assert!(!scratch.0.join(".key.pem.tmp").exists());
+    }
+
+    #[test]
+    fn a_cut_after_installing_the_key_completes_only_a_matching_pair() {
+        let scratch = Scratch::new("cut");
+        let cert = scratch.0.join("cert.pem");
+        let key = scratch.0.join("key.pem");
+        let staged = scratch.0.join(".cert.pem.tmp");
+        let names = ["c220.local".to_owned()];
+        generate_and_write(&cert, &key, &names).unwrap();
+        let original_key = std::fs::read(&key).unwrap();
+        let original_cert = std::fs::read(&cert).unwrap();
+        std::fs::remove_file(&cert).unwrap();
+        assert!(ensure_self_signed(&cert, &key, "c220").is_err());
+        generate_and_write(&staged, &scratch.0.join("other-key"), &names).unwrap();
+        assert!(ensure_self_signed(&cert, &key, "c220").is_err());
+        assert!(!cert.exists());
+        std::fs::write(&staged, &original_cert).unwrap();
+        ensure_self_signed(&cert, &key, "c220").unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), original_key);
+        assert_eq!(std::fs::read(&cert).unwrap(), original_cert);
+        assert!(!staged.exists());
     }
 
     /// A half-present pair is ambiguous: generating would overwrite whichever

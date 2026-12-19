@@ -10,6 +10,9 @@ pub(super) struct HttpRequest {
     /// Exact request target, used for Digest URI binding.
     pub(super) uri: String,
     pub(super) authorization: Option<String>,
+    /// `Origin` and `Host`, which tell a browser's cross-site request apart.
+    pub(super) origin: Option<String>,
+    pub(super) host: Option<String>,
     pub(super) body: Vec<u8>,
 }
 
@@ -68,6 +71,8 @@ pub(super) async fn read_request(stream: &mut ControlStream) -> io::Result<HttpR
 
     let mut content_length = None;
     let mut authorization = None;
+    let mut origin = None;
+    let mut host = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Err(io::Error::new(
@@ -90,6 +95,10 @@ pub(super) async fn read_request(stream: &mut ControlStream) -> io::Result<HttpR
             }
         } else if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.trim().to_string());
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin = Some(value.trim().to_string());
+        } else if name.eq_ignore_ascii_case("host") {
+            host = Some(value.trim().to_string());
         } else if name.eq_ignore_ascii_case("transfer-encoding") && !value.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -121,6 +130,8 @@ pub(super) async fn read_request(stream: &mut ControlStream) -> io::Result<HttpR
         path: target.split('?').next().unwrap_or(target).to_string(),
         uri: target.to_string(),
         authorization,
+        origin,
+        host,
         body,
     })
 }
@@ -148,6 +159,9 @@ pub(super) async fn authorize_request(
     if inner.lockout.is_locked(peer.ip()).await {
         return Err(error_response(403, "authentication temporarily locked"));
     }
+    if is_cross_site(request) {
+        return Err(error_response(403, "cross-site requests are refused"));
+    }
 
     let authorization = request.authorization.as_deref().unwrap_or("");
     let outcome = auth.authorize(
@@ -155,7 +169,6 @@ pub(super) async fn authorize_request(
         &request.uri,
         authorization,
         SystemTime::now(),
-        peer.ip(),
     );
     if outcome == Outcome::Authorized {
         inner.lockout.record_success(peer.ip()).await;
@@ -165,6 +178,30 @@ pub(super) async fn authorize_request(
             inner.lockout.record_failure(peer.ip()).await;
         }
         Err(unauthorized_response(auth, outcome == Outcome::Stale))
+    }
+}
+
+/// Whether this is a browser request made by another site's page.
+///
+/// A browser that has once authenticated to the camera re-sends its Digest
+/// credentials on any later request to it, including a form another page submits,
+/// so authentication alone does not show that the owner meant to `POST /reboot`.
+/// Browsers name the page's origin on every cross-site POST; API clients such as
+/// curl and Home Assistant send no `Origin` at all, so they are unaffected. A same
+/// origin request names this host and is allowed.
+fn is_cross_site(request: &HttpRequest) -> bool {
+    let Some(origin) = request.origin.as_deref() else {
+        return false;
+    };
+    if request.method == "GET" {
+        return false;
+    }
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"));
+    match (authority, request.host.as_deref()) {
+        (Some(authority), Some(host)) => !authority.eq_ignore_ascii_case(host),
+        _ => true,
     }
 }
 

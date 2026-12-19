@@ -42,15 +42,28 @@ fn wsse_requires_fresh_correct_nonreplayed_proof() {
             "<tds:GetCapabilities/>",
             &token(password, b"test nonce", stamp),
         );
-        assert!(!service.authenticate(&Document::parse(&xml).unwrap()));
+        assert_ne!(
+            service.authenticate(&Document::parse(&xml).unwrap()),
+            Auth::Authorized
+        );
     }
     let xml = envelope(
         "<tds:GetCapabilities/>",
         &token("fixture-value", b"test nonce", now),
     );
     let document = Document::parse(&xml).unwrap();
-    assert!(service.authenticate(&document));
-    assert!(!service.authenticate(&document));
+    assert_eq!(service.authenticate(&document), Auth::Authorized);
+    // A retried token is refused, but it is not a guess and must not count
+    // toward the shared lockout the way a wrong password does.
+    assert_eq!(service.authenticate(&document), Auth::Refused);
+    let wrong = envelope(
+        "<tds:GetCapabilities/>",
+        &token("wrong", b"other nonce", now),
+    );
+    assert_eq!(
+        service.authenticate(&Document::parse(&wrong).unwrap()),
+        Auth::WrongProof
+    );
 }
 
 // Only validated cardinal movement reaches the driver; NaN/diagonal/zoom and

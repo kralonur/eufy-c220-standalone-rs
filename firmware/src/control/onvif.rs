@@ -58,20 +58,20 @@ impl Service {
         }
     }
 
-    fn authenticate(&self, document: &Document<'_>) -> bool {
+    fn authenticate(&self, document: &Document<'_>) -> Auth {
         let Some(header) = document
             .root_element()
             .children()
             .find(|n| n.has_tag_name((SOAP, "Header")))
         else {
-            return false;
+            return Auth::Refused;
         };
         let tokens: Vec<_> = header
             .descendants()
             .filter(|n| n.has_tag_name((WSSE, "UsernameToken")))
             .collect();
         let [token] = tokens.as_slice() else {
-            return false;
+            return Auth::Refused;
         };
         let username = child(*token, WSSE, "Username").and_then(|n| n.text());
         let password = child(*token, WSSE, "Password");
@@ -80,28 +80,31 @@ impl Service {
         let (Some(username), Some(password), Some(nonce), Some(created)) =
             (username, password, nonce, created)
         else {
-            return false;
+            return Auth::Refused;
         };
-        if username != self.username
-            || password.attribute("Type") != Some(PASSWORD_DIGEST)
+        // A wrong name is a guess just as a wrong password is.
+        if username != self.username {
+            return Auth::WrongProof;
+        }
+        if password.attribute("Type") != Some(PASSWORD_DIGEST)
             || created.len() > MAX_CREATED_LEN
             || nonce.len() > 4 * NONCE_BYTES
         {
-            return false;
+            return Auth::Refused;
         }
         let Ok(stamp) = OffsetDateTime::parse(created, &Rfc3339) else {
-            return false;
+            return Auth::Refused;
         };
         if (OffsetDateTime::now_utc().unix_timestamp() - stamp.unix_timestamp()).abs()
             > CLOCK_SKEW_SECONDS
         {
-            return false;
+            return Auth::Refused;
         }
         let Ok(nonce) = STANDARD.decode(nonce) else {
-            return false;
+            return Auth::Refused;
         };
         if nonce.is_empty() || nonce.len() > NONCE_BYTES {
-            return false;
+            return Auth::Refused;
         }
         let mut hash = Sha1::new();
         hash.update(&nonce);
@@ -110,18 +113,21 @@ impl Service {
         hash.update(self.password.trim().as_bytes());
         let expected = STANDARD.encode(hash.finalize());
         if !crate::digest::constant_time_eq(password.text().unwrap_or(""), &expected) {
-            return false;
+            return Auth::WrongProof;
         }
         let Ok(mut replay) = self.replay.lock() else {
-            return false;
+            return Auth::Refused;
         };
         let now = Instant::now();
         replay.retain(|(_, seen)| now.duration_since(*seen) < REPLAY_LIFETIME);
+        // A correct proof that is refused here is a retry or a busy client, not a
+        // guess, so it is reported apart from a wrong one and never counts toward
+        // the lockout that HTTP and RTSP share.
         if replay.len() == REPLAY_CAPACITY || replay.iter().any(|(key, _)| *key == replay_key) {
-            return false;
+            return Auth::Refused;
         }
         replay.push_back((replay_key, now));
-        true
+        Auth::Authorized
     }
 
     pub(super) async fn dispatch(
@@ -165,14 +171,13 @@ impl Service {
             if inner.lockout.is_locked(peer.ip()).await {
                 return fault("NotAuthorized", "Authentication temporarily locked");
             }
-            if !self.authenticate(&document) {
-                if document
-                    .descendants()
-                    .any(|n| n.has_tag_name((WSSE, "UsernameToken")))
-                {
+            match self.authenticate(&document) {
+                Auth::Authorized => {}
+                Auth::WrongProof => {
                     inner.lockout.record_failure(peer.ip()).await;
+                    return fault("NotAuthorized", "Authentication required");
                 }
-                return fault("NotAuthorized", "Authentication required");
+                Auth::Refused => return fault("NotAuthorized", "Authentication required"),
             }
             inner.lockout.record_success(peer.ip()).await;
         }
@@ -245,6 +250,17 @@ impl Service {
             &format!("<{prefix}:{name}Response>{result}</{prefix}:{name}Response>"),
         )
     }
+}
+
+/// The outcome of checking a WS-Security UsernameToken.
+#[derive(Debug, PartialEq, Eq)]
+enum Auth {
+    Authorized,
+    /// A wrong user name or a digest that does not match the password: a
+    /// credential guess, and so the only outcome that counts toward the lockout.
+    WrongProof,
+    /// Missing, malformed, stale, replayed, or refused for want of replay space.
+    Refused,
 }
 
 fn child<'a, 'input>(

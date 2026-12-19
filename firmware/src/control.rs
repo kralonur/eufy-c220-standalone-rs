@@ -1080,6 +1080,50 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 401 Unauthorized"));
     }
 
+    /// A browser's cross-site POST must be refused before its credentials are even
+    /// looked at; an API client (no `Origin`) and the same origin are unaffected.
+    #[tokio::test]
+    async fn cross_site_posts_are_refused() {
+        let mut config = ControlServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        config.auth = Some(Arc::new(
+            DigestAuth::new("admin", "test-password").expect("test entropy should be available"),
+        ));
+        let server = ControlServer::start(config, MediaEngineSlot::default(), None)
+            .expect("control server should start");
+        let address = server.local_addr();
+        let send = |headers: &'static str| async move {
+            let mut socket = TcpStream::connect(address)
+                .await
+                .expect("control client should connect");
+            socket
+                .write_all(
+                    format!("POST /reboot HTTP/1.1\r\nHost: camera:8080\r\n{headers}Content-Length: 0\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .expect("request should write");
+            let mut response = Vec::new();
+            socket
+                .read_to_end(&mut response)
+                .await
+                .expect("response should read");
+            String::from_utf8(response).expect("response should be UTF-8")
+        };
+        assert!(
+            send("Origin: https://evil.example\r\n")
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+        assert!(send("Origin: null\r\n").await.starts_with("HTTP/1.1 403"));
+        // Not refused as cross-site: these reach authentication and are challenged.
+        assert!(send("").await.starts_with("HTTP/1.1 401"));
+        assert!(
+            send("Origin: https://camera:8080\r\n")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+    }
+
     #[tokio::test]
     async fn authenticated_control_leaves_only_health_public() {
         let mut config = ControlServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));

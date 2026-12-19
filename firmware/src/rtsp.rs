@@ -118,6 +118,12 @@ const SETUP_DEADLINE: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const SETUP_DEADLINE: Duration = Duration::from_millis(300);
 
+/// A connection must send its first authorized request within this long of being
+/// accepted. The setup deadline restarts with each request, so without a fixed
+/// one a client answering every 401 could keep the only stream slot from its real
+/// consumer indefinitely.
+const AUTHENTICATION_DEADLINE: Duration = SETUP_DEADLINE;
+
 /// A fifteen-second write budget includes waiting for this client's writer lock.
 #[cfg(not(test))]
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -406,7 +412,9 @@ impl RtspServer {
                         "RTSPS port must be non-zero",
                     ));
                 }
-                let listener = StdTcpListener::bind(("0.0.0.0", rtsps.port))?;
+                // The same interface as plaintext RTSP: restricting the bind address
+                // must restrict the encrypted listener too.
+                let listener = StdTcpListener::bind((config.bind_address.ip(), rtsps.port))?;
                 listener.set_nonblocking(true)?;
                 Ok((TcpListener::from_std(listener)?, rtsps.acceptor))
             })
@@ -724,6 +732,9 @@ struct ClientState {
     audio_task: Option<JoinHandle<io::Result<()>>>,
     media_lifetime: Option<watch::Sender<()>>,
     playing: bool,
+    /// Whether any request on this connection has been authorized, or the server
+    /// has no authentication. Until then the connection runs on a fixed deadline.
+    authenticated: bool,
 }
 
 impl ClientState {
@@ -775,9 +786,11 @@ async fn handle_connection(
         audio_task: None,
         media_lifetime: None,
         playing: false,
+        authenticated: inner.auth.is_none(),
     };
     let mut buffer = BytesMut::new();
     let mut shutdown = inner.shutdown.clone();
+    let authentication_deadline = tokio::time::Instant::now() + AUTHENTICATION_DEADLINE;
     let result = async {
         loop {
             let message = tokio::select! {
@@ -792,6 +805,12 @@ async fn handle_connection(
                     state.audio_task.take();
                     result?;
                     break;
+                },
+                _ = tokio::time::sleep_until(authentication_deadline), if !state.authenticated => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "RTSP client did not authenticate in time",
+                    ));
                 },
                 result = read_session_request(&mut reader, &mut buffer, state.playing) => result?,
             };
@@ -844,7 +863,6 @@ async fn handle_request(
             uri,
             &authorization,
             SystemTime::now(),
-            peer.ip(),
         );
         if outcome != Outcome::Authorized {
             if outcome == Outcome::Denied && !authorization.is_empty() {
@@ -854,6 +872,7 @@ async fn handle_request(
             return Ok(false);
         }
         inner.lockout.record_success(peer.ip()).await;
+        state.authenticated = true;
     }
 
     if !method_supported(&method) {
@@ -1006,7 +1025,15 @@ async fn handle_interleaved(state: &mut ClientState, frame: InterleavedFrame) ->
     let Some(sink) = state.backchannel_sink.clone() else {
         return Ok(());
     };
-    let pcm = decode_pcma_rtp(&frame.payload)?;
+    // One malformed talkback packet is dropped rather than ending the session,
+    // which would take the client's video down with it.
+    let pcm = match decode_pcma_rtp(&frame.payload) {
+        Ok(pcm) => pcm,
+        Err(error) => {
+            tracing::debug!(%error, "dropping a malformed RTSP talkback packet");
+            return Ok(());
+        }
+    };
     tokio::task::spawn_blocking(move || sink.send_pcm(&pcm))
         .await
         .map_err(|error| io::Error::other(format!("RTSP talkback worker failed: {error}")))?

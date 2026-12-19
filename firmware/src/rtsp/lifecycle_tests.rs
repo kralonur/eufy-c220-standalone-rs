@@ -162,3 +162,48 @@ async fn idle_setup_expires_and_admission_recovers() {
     .await
     .unwrap();
 }
+
+// An unauthenticated client that keeps answering 401s must not hold the only
+// slot: the setup deadline restarts with every request, so without a fixed
+// deadline from accept it could keep the stream from its real consumer forever.
+#[tokio::test]
+async fn unauthenticated_clients_lose_the_slot_at_a_fixed_deadline() {
+    let mut config = RtspServerConfig::new("127.0.0.1:0".parse().unwrap());
+    config.auth = Some(Arc::new(
+        crate::digest::DigestAuth::new("camera", "test-password").expect("entropy"),
+    ));
+    let server = RtspServer::start(config).unwrap();
+    let mut squatter = tokio::net::TcpStream::connect(server.local_addr())
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let mut closed = false;
+    let mut cseq = 1;
+    // Keep requesting well inside the per-request deadline, for far longer than it.
+    while started.elapsed() < SETUP_DEADLINE * 6 {
+        let request = format!("OPTIONS rtsp://127.0.0.1/live RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n");
+        cseq += 1;
+        if squatter.write_all(request.as_bytes()).await.is_err() {
+            closed = true;
+            break;
+        }
+        let mut response = vec![0; 1024];
+        match tokio::time::timeout(SETUP_DEADLINE / 3, squatter.read(&mut response)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(SETUP_DEADLINE / 3).await;
+    }
+    assert!(
+        closed,
+        "an unauthenticated client kept the slot past the deadline"
+    );
+    assert!(
+        started.elapsed() <= SETUP_DEADLINE * 2,
+        "closed only after {:?}",
+        started.elapsed()
+    );
+}

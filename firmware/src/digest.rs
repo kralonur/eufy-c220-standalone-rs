@@ -107,9 +107,11 @@ pub struct DigestAuth {
     replay: StdMutex<HashMap<ReplayKey, ReplayUse>>,
 }
 
+/// One client's use of one nonce. Deliberately not keyed by address: a second
+/// address presenting the same nonce and cnonce is a copied header, not a second
+/// client, and keying by address would accept the copy.
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct ReplayKey {
-    peer: IpAddr,
     nonce: String,
     cnonce: String,
     algorithm: Algorithm,
@@ -190,7 +192,6 @@ impl DigestAuth {
         uri: &str,
         authorization: &str,
         now: SystemTime,
-        peer: IpAddr,
     ) -> Outcome {
         let Some(fields) = parse_digest_header(authorization) else {
             return Outcome::Denied;
@@ -274,7 +275,7 @@ impl DigestAuth {
             return Outcome::Denied;
         }
         if let Some((nonce_count, cnonce)) = replay
-            && !self.accept_nonce_count(peer, nonce, cnonce, algorithm, nonce_count)
+            && !self.accept_nonce_count(nonce, cnonce, algorithm, nonce_count)
         {
             return Outcome::Denied;
         }
@@ -283,7 +284,6 @@ impl DigestAuth {
 
     fn accept_nonce_count(
         &self,
-        peer: IpAddr,
         nonce: &str,
         cnonce: &str,
         algorithm: Algorithm,
@@ -296,7 +296,6 @@ impl DigestAuth {
         };
         replay.retain(|_, use_| now.duration_since(use_.last_seen) <= self.max_nonce_age);
         let key = ReplayKey {
-            peer,
             nonce: nonce.to_string(),
             cnonce: cnonce.to_string(),
             algorithm,
@@ -458,6 +457,30 @@ impl Default for Lockout {
     }
 }
 
+/// The address a failure is counted against.
+///
+/// An IPv4-mapped IPv6 address is the IPv4 client it carries, and an IPv6 client is
+/// counted by its /64: a host routinely holds many addresses in its own prefix, and
+/// counting each one separately would give it a fresh budget per address.
+fn lockout_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                segments[0],
+                segments[1],
+                segments[2],
+                segments[3],
+                0,
+                0,
+                0,
+                0,
+            ))
+        }
+        v4 => v4,
+    }
+}
+
 impl Lockout {
     pub fn new() -> Self {
         Self::default()
@@ -474,6 +497,7 @@ impl Lockout {
 
     /// Return true while the address is locked out.
     pub async fn is_locked(&self, ip: IpAddr) -> bool {
+        let ip = lockout_key(ip);
         let mut state = self.state.lock().await;
         let Some(attempts) = state.get_mut(&ip) else {
             return false;
@@ -490,6 +514,7 @@ impl Lockout {
 
     /// Count one failed credential attempt.
     pub async fn record_failure(&self, ip: IpAddr) {
+        let ip = lockout_key(ip);
         let mut state = self.state.lock().await;
         let now = std::time::Instant::now();
         if state.len() >= MAX_LOCKOUT_ENTRIES && !state.contains_key(&ip) {
@@ -500,11 +525,22 @@ impl Lockout {
                     now.duration_since(attempts.last_seen) < self.lockout
                 }
             });
-            if state.len() >= MAX_LOCKOUT_ENTRIES
-                && let Some((&oldest, _)) =
-                    state.iter().min_by_key(|(_, attempts)| attempts.last_seen)
-            {
-                state.remove(&oldest);
+            // Only an address that is not locked may make room. Evicting a locked
+            // one would let an attacker unlock its first addresses by failing from
+            // enough new ones; when every entry is locked, the new address is not
+            // tracked, and the table keeps what it has.
+            if state.len() >= MAX_LOCKOUT_ENTRIES {
+                let oldest = state
+                    .iter()
+                    .filter(|(_, attempts)| attempts.locked_until.is_none())
+                    .min_by_key(|(_, attempts)| attempts.last_seen)
+                    .map(|(&ip, _)| ip);
+                match oldest {
+                    Some(oldest) => {
+                        state.remove(&oldest);
+                    }
+                    None => return,
+                }
             }
         }
         let attempts = state.entry(ip).or_insert(Attempts {
@@ -530,7 +566,7 @@ impl Lockout {
 
     /// Clear the failure budget after a valid request.
     pub async fn record_success(&self, ip: IpAddr) {
-        self.state.lock().await.remove(&ip);
+        self.state.lock().await.remove(&lockout_key(ip));
     }
 }
 
@@ -541,7 +577,6 @@ mod tests {
     const USER: &str = "camera";
     const PASSWORD: &str = "s3cret-passphrase";
     const URI: &str = "/live";
-    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
     fn client_header(
         auth: &DigestAuth,
@@ -583,7 +618,7 @@ mod tests {
             for qop in [true, false] {
                 let header = client_header(&auth, "DESCRIBE", URI, PASSWORD, algorithm, qop, now());
                 assert_eq!(
-                    auth.authorize("DESCRIBE", URI, &header, now(), PEER),
+                    auth.authorize("DESCRIBE", URI, &header, now()),
                     Outcome::Authorized
                 );
             }
@@ -591,24 +626,20 @@ mod tests {
     }
 
     // Replaying a signed, unexpired response must not repeat an authenticated
-    // operation. Increasing counts and independent peers still work.
+    // operation. The client address is not an input, so a captured header is
+    // refused from any address. Increasing counts still work.
     #[test]
     fn tracks_authenticated_nonce_counts_without_poisoning_them_on_failure() {
         let auth = DigestAuth::new(USER, PASSWORD).unwrap();
         let algorithm = Algorithm::Sha256;
         let header = client_header(&auth, "DESCRIBE", URI, PASSWORD, algorithm, true, now());
         assert_eq!(
-            auth.authorize("DESCRIBE", URI, &header, now(), PEER),
+            auth.authorize("DESCRIBE", URI, &header, now()),
             Outcome::Authorized
         );
         assert_eq!(
-            auth.authorize("DESCRIBE", URI, &header, now(), PEER),
+            auth.authorize("DESCRIBE", URI, &header, now()),
             Outcome::Denied
-        );
-        let other = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-        assert_eq!(
-            auth.authorize("DESCRIBE", URI, &header, now(), other),
-            Outcome::Authorized
         );
 
         let nonce = auth.nonce(now());
@@ -621,16 +652,13 @@ mod tests {
         let next = format!(
             "Digest username=\"{USER}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"{URI}\", response=\"{response}\", algorithm=SHA-256, qop=auth, nc={count}, cnonce=\"{cnonce}\""
         );
+        assert_eq!(auth.authorize("SETUP", URI, &next, now()), Outcome::Denied);
         assert_eq!(
-            auth.authorize("SETUP", URI, &next, now(), PEER),
-            Outcome::Denied
-        );
-        assert_eq!(
-            auth.authorize("DESCRIBE", URI, &next, now(), PEER),
+            auth.authorize("DESCRIBE", URI, &next, now()),
             Outcome::Authorized
         );
         assert_eq!(
-            auth.authorize("DESCRIBE", URI, &header, now(), PEER),
+            auth.authorize("DESCRIBE", URI, &header, now()),
             Outcome::Denied
         );
         for invalid in ["0", "00000000", "0000000g", "000000001"] {
@@ -651,7 +679,7 @@ mod tests {
             now(),
         );
         assert_eq!(
-            auth.authorize("DESCRIBE", URI, &wrong, now(), PEER),
+            auth.authorize("DESCRIBE", URI, &wrong, now()),
             Outcome::Denied
         );
         let right = client_header(
@@ -664,18 +692,15 @@ mod tests {
             now(),
         );
         assert_eq!(
-            auth.authorize("DESCRIBE", "/other", &right, now(), PEER),
+            auth.authorize("DESCRIBE", "/other", &right, now()),
             Outcome::Denied
         );
         let mismatched_uri = right.replace("uri=\"/live\"", "uri=\"/other\"");
         assert_eq!(
-            auth.authorize("DESCRIBE", URI, &mismatched_uri, now(), PEER),
+            auth.authorize("DESCRIBE", URI, &mismatched_uri, now()),
             Outcome::Denied
         );
-        assert_eq!(
-            auth.authorize("SETUP", URI, &right, now(), PEER),
-            Outcome::Denied
-        );
+        assert_eq!(auth.authorize("SETUP", URI, &right, now()), Outcome::Denied);
     }
 
     #[test]
@@ -743,10 +768,7 @@ mod tests {
             let header = format!(
                 "Digest username=\"{USER}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"{URI}\", response=\"{response}\", algorithm=SHA-256, qop=auth, nc=00000001, cnonce=\"{cnonce}\""
             );
-            assert_eq!(
-                auth.authorize("DESCRIBE", URI, &header, now(), PEER),
-                expected
-            );
+            assert_eq!(auth.authorize("DESCRIBE", URI, &header, now()), expected);
         }
     }
 
@@ -765,13 +787,7 @@ mod tests {
             now(),
         );
         assert_eq!(
-            auth.authorize(
-                "DESCRIBE",
-                URI,
-                &header,
-                now() + Duration::from_secs(31),
-                PEER
-            ),
+            auth.authorize("DESCRIBE", URI, &header, now() + Duration::from_secs(31)),
             Outcome::Stale
         );
     }
@@ -786,5 +802,40 @@ mod tests {
         assert!(lockout.is_locked(ip).await);
         lockout.record_success(ip).await;
         assert!(!lockout.is_locked(ip).await);
+    }
+
+    #[tokio::test]
+    async fn failing_from_many_new_addresses_does_not_unlock_old_ones() {
+        let lockout = Lockout::with_policy(1, Duration::from_secs(60));
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        lockout.record_failure(first).await;
+        assert!(lockout.is_locked(first).await);
+        for host in 0..=MAX_LOCKOUT_ENTRIES as u16 * 2 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0xC633_6400_u32 + u32::from(host)));
+            lockout.record_failure(ip).await;
+        }
+        assert!(
+            lockout.is_locked(first).await,
+            "a locked address was evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_prefix_and_mapped_ipv4_share_one_budget() {
+        let lockout = Lockout::with_policy(2, Duration::from_secs(60));
+        lockout
+            .record_failure("2001:db8:1:2::a".parse().unwrap())
+            .await;
+        lockout
+            .record_failure("2001:db8:1:2::b".parse().unwrap())
+            .await;
+        assert!(lockout.is_locked("2001:db8:1:2::c".parse().unwrap()).await);
+        assert!(!lockout.is_locked("2001:db8:1:3::a".parse().unwrap()).await);
+
+        lockout.record_failure("192.0.2.7".parse().unwrap()).await;
+        lockout
+            .record_failure("::ffff:192.0.2.7".parse().unwrap())
+            .await;
+        assert!(lockout.is_locked("192.0.2.7".parse().unwrap()).await);
     }
 }

@@ -66,6 +66,7 @@
           # be used with --target. native/arm-cc.sh and native/arm-linker.sh call
           # `clang` directly and supply the triple.
           pkgs.${llvm}.clang-unwrapped
+          (lib.getBin pkgs.${llvm}.llvm) # llvm-strip for packaging and updates
           gcc # the host cc that cargo test builds ring with
           binutils # size -A, used by native/check.sh
 

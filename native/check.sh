@@ -19,7 +19,15 @@ ARTIFACT="target/$TARGET/release/c220-firmware"
 # is the smaller figure plus 10%, which leaves room for a dependency bump and
 # still catches what this is for: the tracing-subscriber `env-filter` feature cost
 # 253 KB, 11%, before it was removed.
-REFERENCE_SIZE=1999360
+#
+# The recorded figure is the size as last reviewed, so the printed difference is
+# what changed since then: 2,143,512 bytes with the pinned devshell. Of that,
+# +134 KB arrived with PTZ homing, the shared RTSP/RTSPS consumer and the
+# dependency-feature change that followed them (those commits do not build
+# separately, so the split between them is unknown), and +10 KB with the
+# hardening fixes. The budget stays where it was; that leaves about 56 KB, so the next
+# feature of that size is a deliberate decision rather than a silent one.
+REFERENCE_SIZE=2143512
 SIZE_BUDGET=${SIZE_BUDGET:-2200000}
 
 failed=0
@@ -99,6 +107,7 @@ if [ ! -f "$ARTIFACT" ]; then
     printf 'no artifact at %s: the build above did not produce one\n' "$ARTIFACT"
     failed=$((failed + 1))
 else
+    check "firmware ELF" ./native/check-camera-binary.sh "$ARTIFACT"
     size=$(stat -c %s "$ARTIFACT")
     printf '%s bytes, %+d against the recorded %s\n' \
         "$size" "$((size - REFERENCE_SIZE))" "$REFERENCE_SIZE"

@@ -46,7 +46,9 @@ SQUASHFS_OUT=dist/c220-home.squashfs \
 
 Engine output: `dist/c220-media-engine-rust`. Packaging installs it as
 `/home/c220-media-engine`, stages `dist/c220-home`, preserves required factory
-helpers/calibration and removes superseded media binaries. `BASE_HOME` is a
+helpers/calibration and removes superseded media binaries. Custom staging
+directories must be empty. Only the default stage can be rebuilt in place.
+`BASE_HOME` is a
 preserved factory tree, not your live NVRAM. Startup changes are explicit through
 `INSTALL_STARTUP_HOOK=1`.
 
@@ -55,8 +57,8 @@ customised layout; fresh-factory conversion is not yet verified. Do not bypass
 it with `SECURE_DEPLOYMENT=0`. See [installation](setup-and-recovery.md#3-build).
 
 The image must fit **4,915,200 bytes**, including alignment and the extra write
-block required by the reference board. Packaging's size check alone is not a
-safe-flash check. Use only the [write/readback procedure](setup-and-recovery.md#4-write-and-verify).
+block required by the reference board. Packaging checks this padded size but
+does not verify the device layout or perform a write. Use only the [write/readback procedure](setup-and-recovery.md#4-write-and-verify).
 
 `nix run .` lists tasks; `.#check`, `.#build`, `.#engine`, `.#package`, `.#verify`,
 `.#size` and `.#bloat` wrap the corresponding scripts/tools. Engine/package still

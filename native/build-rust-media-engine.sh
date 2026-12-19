@@ -38,6 +38,9 @@ mkdir -p "$SHIM_DIR" "$(dirname -- "$OUT")"
 ln -sf "$ROOTFS_LIB/libc.so.0" "$SHIM_DIR/libc.so"
 ln -sf "$ROOTFS_LIB/libgcc_s.so.1" "$SHIM_DIR/libgcc_s.so"
 
+# The Nix shell's host -rpath (including the checkout path) must not be
+# appended to the camera library search path set by arm-engine-linker.sh.
+NIX_LDFLAGS= \
 RUSTFLAGS="-C target-feature=-crt-static" \
 CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER="$SCRIPT_DIR/arm-engine-linker.sh" \
 C220_UCLIBC_SHIM="$SHIM_DIR" \

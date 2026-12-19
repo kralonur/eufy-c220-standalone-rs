@@ -14,12 +14,14 @@ case "$STAGE" in
     /*) ;;
     *) STAGE="$REPO_ROOT/$STAGE" ;;
 esac
-STRIP=${STRIP:-llvm-strip}
+# Nix exports STRIP=strip for the build host, which cannot strip ARM binaries.
+CAMERA_ROOT=${CAMERA_ROOT:-"$SCRIPT_DIR/camera-rootfs"}
 SQUASHFS_OUT=${SQUASHFS_OUT:-}
 INSTALL_STARTUP_HOOK=${INSTALL_STARTUP_HOOK:-0}
 REMOVE_LEGACY_MEDIA=${REMOVE_LEGACY_MEDIA:-1}
 SECURE_DEPLOYMENT=${SECURE_DEPLOYMENT:-1}
 HOME_PARTITION_BYTES=4915200
+ERASE_BLOCK_BYTES=65536
 
 if [ -n "$BASE_HOME" ]; then
     if [ ! -d "$BASE_HOME" ]; then
@@ -46,7 +48,10 @@ stage_name=$(basename -- "$STAGE")
 case "$stage_name" in
     /|.|..) echo "refusing to use $STAGE as the stage" >&2; exit 1 ;;
 esac
-stage_parent=$(CDPATH= cd -- "$(dirname -- "$STAGE")" 2>/dev/null && pwd) || {
+if [ "$STAGE" = "$REPO_ROOT/dist/c220-home" ]; then
+    mkdir -p "$REPO_ROOT/dist"
+fi
+stage_parent=$(CDPATH= cd -- "$(dirname -- "$STAGE")" 2>/dev/null && pwd -P) || {
     echo "the parent of STAGE does not exist: $STAGE" >&2
     exit 1
 }
@@ -61,7 +66,28 @@ case "$STAGE" in
         ;;
 esac
 
-rm -rf "$STAGE"
+if [ -n "$BASE_HOME" ]; then
+    base=$(CDPATH= cd -- "$BASE_HOME" && pwd -P)
+    case "$base/" in
+        "$STAGE"/*) echo "STAGE would remove BASE_HOME" >&2; exit 1 ;;
+    esac
+    case "$STAGE/" in
+        "$base"/*) echo "STAGE must not be inside BASE_HOME" >&2; exit 1 ;;
+    esac
+fi
+
+# Only rebuild a previous package in place. A typo must not recursively
+# delete an unrelated directory (e.g. a flash backup under dist).
+if [ -L "$STAGE" ]; then
+    echo "refusing a symlink as STAGE: $STAGE" >&2
+    exit 1
+elif [ "$STAGE" = "$REPO_ROOT/dist/c220-home" ] &&
+    [ -f "$STAGE/c220-firmware" ] && [ -f "$STAGE/script/c220-startup.sh" ]; then
+    rm -rf "$STAGE"
+elif [ -e "$STAGE" ] && ! rmdir "$STAGE"; then
+    echo "STAGE must be empty or the previous default package: $STAGE" >&2
+    exit 1
+fi
 mkdir -p "$STAGE/script" "$STAGE/lib"
 if [ -n "$BASE_HOME" ]; then
     cp -a "$BASE_HOME"/. "$STAGE"/
@@ -124,11 +150,13 @@ fi
         cargo build --release --locked --target "$TARGET" -p c220-firmware
 )
 cp "$REPO_ROOT/target/$TARGET/release/c220-firmware" "$STAGE/c220-firmware"
-"$STRIP" -s "$STAGE/c220-firmware"
+llvm-strip -s "$STAGE/c220-firmware"
 
 # The deployed companion is the Rust media engine; the legacy C builder remains
 # available as a reference but is not part of the package anymore.
 "$SCRIPT_DIR/build-rust-media-engine.sh" "$STAGE/c220-media-engine"
+"$SCRIPT_DIR/check-camera-binary.sh" "$STAGE/c220-firmware"
+"$SCRIPT_DIR/check-camera-binary.sh" "$STAGE/c220-media-engine"
 cp "$SCRIPT_DIR/c220-startup.sh" "$STAGE/script/c220-startup.sh"
 cp "$SCRIPT_DIR/c220-wifi.sh" "$STAGE/script/c220-wifi.sh"
 cp "$SCRIPT_DIR/c220-recovery.sh" "$STAGE/script/c220-recovery.sh"
@@ -143,8 +171,8 @@ chmod 755 "$STAGE/c220-firmware" "$STAGE/c220-media-engine" \
 # These are the only files from the local factory bundle that belong in /home.
 # The loader, libc, Rockchip, and C++ libraries stay in their preserved factory
 # rootfs locations and are linked by the companion through its camera RPATH.
-cp -a "$SCRIPT_DIR/camera-rootfs/home/lib/libfdk-aac.so.1" "$STAGE/lib/"
-cp -a "$SCRIPT_DIR/camera-rootfs/home/os03b10_CMK-OT2117-PC1_30IRC-F16.bin" "$STAGE/"
+cp -a "$CAMERA_ROOT/home/lib/libfdk-aac.so.1" "$STAGE/lib/"
+cp -a "$CAMERA_ROOT/home/os03b10_CMK-OT2117-PC1_30IRC-F16.bin" "$STAGE/"
 
 if [ "$INSTALL_STARTUP_HOOK" = 1 ]; then
     if [ -z "$BASE_HOME" ] || [ ! -f "$STAGE/script/app.sh" ]; then
@@ -161,8 +189,8 @@ if [ -n "$SQUASHFS_OUT" ]; then
     fi
     # Hardening strips the factory startup tail, so an image without the hooks
     # boots with no Wi-Fi and no services. A flashable image must carry both.
-    for hook in /home/script/c220-recovery.sh /home/script/c220-startup.sh; do
-        if ! grep -Fq "$hook" "$STAGE/script/app.sh" 2>/dev/null; then
+    for hook in '/home/script/c220-recovery.sh' '/home/script/c220-startup.sh &'; do
+        if ! grep -Fxq "    $hook" "$STAGE/script/app.sh" 2>/dev/null; then
             echo "SQUASHFS_OUT image would not start $hook; set INSTALL_STARTUP_HOOK=1" >&2
             exit 1
         fi
@@ -172,8 +200,11 @@ if [ -n "$SQUASHFS_OUT" ]; then
     # builder. Firmware files must still be root-owned on the target.
     mksquashfs "$STAGE" "$SQUASHFS_OUT" -comp xz -b 131072 -noappend -all-root
     squashfs_size=$(stat -c '%s' "$SQUASHFS_OUT")
-    if [ "$squashfs_size" -gt "$HOME_PARTITION_BYTES" ]; then
-        echo "refusing oversized /home image: $squashfs_size > $HOME_PARTITION_BYTES bytes" >&2
+    # Round up the readback, then reserve the sacrificial last write block.
+    blocks=$(( (squashfs_size + ERASE_BLOCK_BYTES - 1) / ERASE_BLOCK_BYTES ))
+    write_bytes=$(( (blocks + 1) * ERASE_BLOCK_BYTES ))
+    if [ "$write_bytes" -gt "$HOME_PARTITION_BYTES" ]; then
+        echo "refusing oversized /home write: $write_bytes > $HOME_PARTITION_BYTES bytes" >&2
         exit 1
     fi
 fi

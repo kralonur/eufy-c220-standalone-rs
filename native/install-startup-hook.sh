@@ -20,8 +20,12 @@ if [ ! -f "$APP_SH" ]; then
     exit 1
 fi
 if grep -Fq "$STARTUP_PATH" "$APP_SH" || grep -Fq "$RECOVERY_PATH" "$APP_SH"; then
-    echo "startup hooks already present in $APP_SH"
-    exit 0
+    if grep -Fxq "    $RECOVERY_PATH" "$APP_SH" && grep -Fxq "    $STARTUP_PATH &" "$APP_SH"; then
+        echo "startup hooks already present in $APP_SH"
+        exit 0
+    fi
+    echo "incomplete or unrecognized startup hooks in $APP_SH" >&2
+    exit 1
 fi
 
 mode=$(stat -c '%a' "$APP_SH")
@@ -32,7 +36,9 @@ trap 'rm -f "$TEMP"' EXIT HUP INT TERM
 # can run first. A file without a shebang gets it at the top.
 first_line=$(head -n 1 "$APP_SH")
 {
-    printf '%s\n' "$first_line"
+    if [ "${first_line#\#!}" != "$first_line" ]; then
+        printf '%s\n' "$first_line"
+    fi
     cat <<'EOF'
 
 # Bounded card recovery, deliberately first: this is the only path that works
@@ -58,6 +64,7 @@ if [ -x /home/script/c220-startup.sh ]; then
 fi
 EOF
 
+sh -n "$TEMP"
 chmod "$mode" "$TEMP"
 mv -f "$TEMP" "$APP_SH"
 trap - EXIT HUP INT TERM

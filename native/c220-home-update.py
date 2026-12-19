@@ -358,15 +358,21 @@ def step_build(work: Work, firmware: Path, engine: Path | None) -> None:
     unsquash(work.path("mtd6-home-before.bin"), base)
     for forbidden in ("app/anker_t8w11", "app/priv.key", "app/ipclink_eufy", "c220-daemon"):
         require(not (base / forbidden).exists(), f"the live /home still contains {forbidden}")
-    require((base / "nvram").is_dir() and not list((base / "nvram").iterdir()),
+    require((base / "nvram").is_dir() and not (base / "nvram").is_symlink()
+            and not list((base / "nvram").iterdir()),
             "the image's nvram mount point is not empty")
     shutil.copytree(base, stage, symlinks=True)
     before = manifest(stage)
     replaced = [("c220-firmware", firmware)] + ([("c220-media-engine", engine)] if engine else [])
     for name, source in replaced:
+        require((stage / name).is_file() and not (stage / name).is_symlink(),
+                f"expected a regular /home/{name} in the backup")
         shutil.copyfile(source, stage / name)
         (stage / name).chmod(0o755)
     subprocess.run(["llvm-strip", "-s", str(stage / "c220-firmware")], check=True)
+    for name, _ in replaced:
+        check = subprocess.run([REPO / "native/check-camera-binary.sh", stage / name])
+        require(check.returncode == 0, f"wrong camera binary: {name}")
     after = manifest(stage)
     delta = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
     require(delta == sorted(name for name, _ in replaced), f"unexpected image delta: {delta}")
@@ -375,6 +381,8 @@ def step_build(work: Work, firmware: Path, engine: Path | None) -> None:
                     "-noappend", "-no-progress", "-all-root", "-quiet"], check=True)
     unsquash(image, verify)
     require(manifest(verify) == after, "the image does not unpack to the staged tree")
+    require((verify / "nvram").is_dir() and not (verify / "nvram").is_symlink(),
+            "the image lost its NVRAM mount point")
     size = image.stat().st_size
     aligned = (size + BLOCK - 1) // BLOCK * BLOCK
     require(aligned + BLOCK <= HOME_BYTES, "the image does not fit the partition")

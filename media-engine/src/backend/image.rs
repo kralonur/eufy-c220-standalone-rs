@@ -121,6 +121,16 @@ impl ImagePath {
         &self.aiq
     }
 
+    /// A second owner of the tuning context.
+    ///
+    /// The monitor thread takes this value, so without another owner AIQ would
+    /// stop whenever that thread ends - and every thread ends on the same stop
+    /// flag, so that could be before the capture node and the encoder, which the
+    /// reference engine stops first. The backend holds this and releases it last.
+    pub fn tuning_owner(&self) -> Arc<Aiq> {
+        Arc::clone(&self.aiq)
+    }
+
     /// One sample from the detector, or `Unknown` when there is nothing to read.
     ///
     /// A missing detector or a statistics call that times out is not an error: the

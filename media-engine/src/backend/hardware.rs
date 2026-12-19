@@ -211,14 +211,18 @@ impl Speaker {
 
     /// Decode one AAC access unit and play whatever frames it yields.
     fn play_aac(&mut self, payload: &[u8], timestamp_us: u64) {
-        // Keep the original access-unit pointer and carry only FDK's
-        // bytes-valid count, matching the reference C implementation.
+        // FDK reports how many of the bytes it was given are still unread; they
+        // are the tail of the access unit. The reference C engine passed the start
+        // again, which feeds a body larger than FDK's input buffer twice.
         let mut bytes_valid = payload.len();
         let mut pcm = [0_i16; PCM_SAMPLES];
 
         for _ in 0..MAX_DECODE_ATTEMPTS {
             if bytes_valid > 0 {
-                match self.decoder.fill(payload, bytes_valid) {
+                match self
+                    .decoder
+                    .fill(super::aac::unread_tail(payload, bytes_valid), bytes_valid)
+                {
                     Ok(valid) => bytes_valid = valid,
                     Err(error) => {
                         media_log!("media_aac_fill_error={error}");
@@ -408,11 +412,10 @@ fn forward_captured_audio(
         // The encoder usually stamps blocks; when it does not, the engine counts
         // 20 ms frames itself - the length of one G.711 block at 8 kHz, which is
         // also how the daemon splits a record into RTSP frames.
-        let timestamp = if block.timestamp() != 0 {
-            block.timestamp()
-        } else {
-            fallback.advance()
-        };
+        // Anchored to the last real stamp, as video is: restarting the count at
+        // zero would make the RTSP audio clock jump back.
+        let timestamp =
+            fallback.capture_or_advance((block.timestamp() != 0).then(|| block.timestamp()));
         if length > 0 && length <= AUDIO_MAX_PAYLOAD {
             // A failed send means the daemon went away; the session thread notices
             // that too and detaches the sink, so this is not worth a log line per
@@ -450,6 +453,9 @@ pub struct HardwareBackend {
     microphone: Option<Microphone>,
     video_pipeline: Option<VideoPipeline>,
     image: Option<NightMonitor>,
+    /// Keeps the ISP tuning context alive until the video path is down; see
+    /// [`ImagePath::tuning_owner`].
+    tuning: Option<Arc<crate::vendor::aiq::Aiq>>,
     capture_enabled: bool,
     /// The night state the daemon is told about, shared with the monitor thread
     /// that owns the IR-cut, the IR LED and the ISP scene.
@@ -476,6 +482,7 @@ impl HardwareBackend {
             microphone: None,
             video_pipeline: None,
             image: None,
+            tuning: None,
             capture_enabled,
             night: Arc::new(Mutex::new(NightState::new())?),
         })
@@ -541,18 +548,21 @@ impl Backend for HardwareBackend {
         // programs the ISP that fills them, and AIQ reads its tuning files as it
         // initializes.
         match ImagePath::open(&self.iq_directory) {
-            Ok(image) => match NightMonitor::start(
-                image,
-                Arc::clone(&sink),
-                Arc::clone(&shutdown),
-                Arc::clone(&self.night),
-            ) {
-                Ok(monitor) => self.image = Some(monitor),
-                Err(error) => {
-                    media_log!("media_night_monitor_error={error}");
-                    failure = Some(error);
+            Ok(image) => {
+                self.tuning = Some(image.tuning_owner());
+                match NightMonitor::start(
+                    image,
+                    Arc::clone(&sink),
+                    Arc::clone(&shutdown),
+                    Arc::clone(&self.night),
+                ) {
+                    Ok(monitor) => self.image = Some(monitor),
+                    Err(error) => {
+                        media_log!("media_night_monitor_error={error}");
+                        failure = Some(error);
+                    }
                 }
-            },
+            }
             Err(error) => {
                 media_log!("media_aiq_error={error}");
                 failure = Some(error);
@@ -666,12 +676,15 @@ impl Backend for HardwareBackend {
         // microphone joins its thread, which releases the capture device and its
         // encoder; dropping the video pipeline joins the capture thread, which
         // stops the capture node and destroys the encoder channel.
-        // The night monitor first: it is what releases the ISP tuning context, and
-        // the reference engine joins its night thread before the rest too.
+        // The night monitor's thread is joined first, as the reference engine
+        // joins its night thread before the rest. It no longer owns the only
+        // reference to the ISP tuning context, so AIQ stays up until the capture
+        // node and the encoder are down, and is released last below.
         self.image = None;
         self.microphone = None;
         self.speaker = None;
         self.video_pipeline = None;
+        self.tuning = None;
         media_log!("media_devices_stopped=1");
     }
 }

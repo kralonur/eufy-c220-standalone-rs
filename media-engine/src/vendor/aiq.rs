@@ -230,6 +230,8 @@ unsafe impl Send for Aiq {}
 // SAFETY: sharing is only through `Arc<Aiq>` between the engine and the night
 // monitor, and only the monitor issues the `&self` calls, so the library never
 // sees concurrent calls on this context even though `&self` would permit them.
+// The engine's own `Arc` makes no calls at all; it only decides when the last
+// reference - and so `stop`/`deinit` - goes, which is after the video path.
 unsafe impl Sync for Aiq {}
 
 impl Drop for Aiq {

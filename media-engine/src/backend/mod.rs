@@ -11,6 +11,7 @@ use crate::platform::Error;
 use crate::platform::signal::Shutdown;
 use alloc::sync::Arc;
 
+pub mod aac;
 #[cfg(all(target_arch = "arm", feature = "hardware"))]
 mod hardware;
 #[cfg(all(target_arch = "arm", feature = "hardware"))]

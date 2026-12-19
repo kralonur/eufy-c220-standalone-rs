@@ -101,6 +101,16 @@ const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 /// Frames between statistics lines (reference value).
 const STATS_INTERVAL: u64 = 75;
 
+/// Consecutive capture failures - an empty poll, a failed dequeue - after which
+/// the device is treated as wedged. At the poll timeout that is about a minute of
+/// no frames at all; a single requeue failure or an error flag on the device would
+/// otherwise make every poll return at once and spin a core forever with no video.
+const MAX_CONSECUTIVE_CAPTURE_FAILURES: u32 = 20;
+
+/// Pause after a failed dequeue, so a device stuck in an error state is retried
+/// at a bounded rate rather than in a busy loop.
+const DEQUEUE_RETRY_PAUSE_US: u32 = 50_000;
+
 /// Name the capture thread carries in `/proc`.
 const VIDEO_THREAD: &str = "c220-video";
 
@@ -270,10 +280,11 @@ impl VideoPipeline {
         let fps = config.fps;
 
         // Declared in release order: the last value declared is dropped first, so
-        // the capture stops before the encoder is torn down, as in the reference
-        // engine's `close_video`.
-        let mut channel = pipeline.channel;
+        // the capture stops first, as in the reference engine's `close_video`, and
+        // the encoder channel is destroyed before the input buffer it may still
+        // reference after a timed-out `get_stream` is freed.
         let mut input = pipeline.input;
+        let mut channel = pipeline.channel;
         let mut device = pipeline.device;
         let thread = thread::spawn(VIDEO_THREAD, move || {
             capture_loop(&mut device, &mut input, &mut channel, fps, &sink, &shutdown)
@@ -362,22 +373,42 @@ fn capture_loop(
     let mut stream = EncodedStreamBuffer::<MAX_PACKS>::new();
     let mut fallback = Counter::new(MICROSECONDS_PER_SECOND / u64::from(fps.max(1)));
     let mut stats = Stats::default();
+    let mut consecutive_failures = 0_u32;
 
     while !shutdown.requested() {
+        // Counted on every pass, not only after a frame, so the statistics line
+        // keeps coming when the sensor stops: that is when its counters matter.
+        stats.iterations += 1;
+        if stats.iterations.is_multiple_of(STATS_INTERVAL) {
+            stats.log(fps);
+        }
+        if consecutive_failures >= MAX_CONSECUTIVE_CAPTURE_FAILURES {
+            // Ending the engine is the recovery: the firmware sees the session
+            // close and the supervisor restarts the whole media path.
+            media_log!("media_capture_wedged failures={consecutive_failures}; stopping the engine");
+            stats.log(fps);
+            shutdown.request();
+            break;
+        }
+
         if !matches!(device.wait_readable(POLL_TIMEOUT_MS), Ok(true)) {
             stats.empty += 1;
+            consecutive_failures += 1;
             continue;
         }
 
         let frame = match device.dequeue() {
             Ok(frame) => frame,
             Err(_) => {
-                // A frame that could not be taken is not worth a log line: the
-                // device is polled again immediately.
+                // A frame that could not be taken is not worth a log line per
+                // frame; the statistics line and the wedge check cover it.
                 stats.empty += 1;
+                consecutive_failures += 1;
+                sleep_us(DEQUEUE_RETRY_PAUSE_US);
                 continue;
             }
         };
+        consecutive_failures = 0;
 
         if (frame.bytes_used as usize) < FRAME_SIZE {
             stats.short += 1;
@@ -443,9 +474,11 @@ fn capture_loop(
         }
 
         let mut total = 0;
+        let mut truncated = false;
         for pack in stream.packs() {
             let length = pack.len();
             if total + length > MAX_ACCESS_UNIT {
+                truncated = true;
                 break;
             }
             // Reading an encoded pack is reading DMA output: invalidate before.
@@ -455,6 +488,16 @@ fn capture_loop(
         }
         if channel.release_stream(&mut stream).is_err() {
             stats.stream_errors += 1;
+        }
+        // A frame larger than the buffer is dropped, not sent cut short: a partial
+        // keyframe would be flagged as one and corrupt every frame that refers to
+        // it. A fresh keyframe is requested so the stream recovers at once.
+        if truncated {
+            stats.oversized += 1;
+            if channel.request_keyframe().is_err() {
+                stats.stream_errors += 1;
+            }
+            continue;
         }
 
         if total > 0 {
@@ -473,22 +516,6 @@ fn capture_loop(
                 keyframe,
                 pts_us,
                 &access_unit[..total],
-            );
-        }
-
-        stats.iterations += 1;
-        if stats.iterations % STATS_INTERVAL == 0 {
-            media_log!(
-                "media_capture_stats captured={} empty={} short={} send_err={} stream_err={} bytes={} fps={} pts_first_us={} pts_last_us={}",
-                stats.captured,
-                stats.empty,
-                stats.short,
-                stats.send_errors,
-                stats.stream_errors,
-                stats.bytes,
-                fps,
-                stats.first_pts_us,
-                stats.last_pts_us
             );
         }
     }
@@ -514,8 +541,27 @@ struct Stats {
     short: u64,
     send_errors: u64,
     stream_errors: u64,
+    oversized: u64,
     bytes: u64,
     first_pts_us: u64,
     last_pts_us: u64,
     iterations: u64,
+}
+
+impl Stats {
+    fn log(&self, fps: u32) {
+        media_log!(
+            "media_capture_stats captured={} empty={} short={} send_err={} stream_err={} oversized={} bytes={} fps={} pts_first_us={} pts_last_us={}",
+            self.captured,
+            self.empty,
+            self.short,
+            self.send_errors,
+            self.stream_errors,
+            self.oversized,
+            self.bytes,
+            fps,
+            self.first_pts_us,
+            self.last_pts_us
+        );
+    }
 }

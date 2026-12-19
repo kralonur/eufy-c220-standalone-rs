@@ -360,6 +360,9 @@ unsafe extern "C" {
     fn RK_MPI_VENC_SendFrame(channel: c_int, frame: *mut VideoFrameInfo, timeout_ms: i32) -> i32;
     fn RK_MPI_VENC_GetStream(channel: c_int, stream: *mut EncodedStream, timeout_ms: i32) -> i32;
     fn RK_MPI_VENC_ReleaseStream(channel: c_int, stream: *mut EncodedStream) -> i32;
+    // `RK_S32 RK_MPI_VENC_RequestIDR(VENC_CHN VeChn, RK_BOOL bInstant)` in the
+    // public Rockit header; both arguments are plain integers.
+    fn RK_MPI_VENC_RequestIDR(channel: c_int, instant: c_int) -> i32;
 
     pub fn RK_MPI_AI_SetPubAttr(device: c_int, attributes: *const AudioAttributes) -> i32;
     pub fn RK_MPI_AI_Enable(device: c_int) -> i32;
@@ -1094,6 +1097,15 @@ impl EncoderChannel {
         let released = check(unsafe { RK_MPI_VENC_ReleaseStream(self.channel, buffer.stream()) });
         buffer.reset();
         released
+    }
+}
+
+impl EncoderChannel {
+    /// Ask the encoder to make the next frame a keyframe.
+    pub fn request_keyframe(&mut self) -> Result<(), Error> {
+        // SAFETY: integer channel id and boolean only; the channel is live for
+        // this value's life.
+        check(unsafe { RK_MPI_VENC_RequestIDR(self.channel, 1) })
     }
 }
 

@@ -1076,6 +1076,9 @@ impl EncoderChannel {
         timeout_ms: i32,
     ) -> Result<(), Error> {
         buffer.reset();
+        // Capacity is an input to GetStream only. ReleaseStream takes the
+        // actual count returned by GetStream, not the unused slots.
+        buffer.stream.pack_count = PACKS as u32;
         // SAFETY: `buffer.stream()` points at the buffer's stream description,
         // whose `packs` points at its own `PACKS`-element array with
         // `pack_count = PACKS`, so the encoder writes only within the buffer; the
@@ -1169,7 +1172,6 @@ impl<const PACKS: usize> EncodedStreamBuffer<PACKS> {
     /// Point the stream description at this buffer's pack array.
     fn stream(&mut self) -> *mut EncodedStream {
         self.stream.packs = self.packs.as_mut_ptr();
-        self.stream.pack_count = PACKS as u32;
         &mut self.stream
     }
 
@@ -1218,8 +1220,7 @@ impl EncodedPack {
 
     /// The encoded bytes in this pack.
     ///
-    /// `None` means the encoder produced an empty pack, which the reference
-    /// engine also skips.
+    /// `None` means the pack is empty or the block could not be mapped.
     pub fn data(&self) -> Option<&[u8]> {
         if self.block.is_null() || self.length == 0 {
             return None;

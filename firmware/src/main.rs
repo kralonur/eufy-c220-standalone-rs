@@ -468,11 +468,10 @@ fn run_media_loop(
                 // A record the RTSP side rejects is the engine's content, not a
                 // broken connection: one odd record is dropped, and only a
                 // failure to read ends this loop and restarts the services.
-                Some(record) if record.kind.is_video() => {
-                    if let Err(error) = rtsp.push_video_record(record) {
-                        tracing::warn!(%error, "dropping a video record");
-                    }
-                }
+                Some(record) if record.kind.is_video() => match rtsp.push_video_record(record) {
+                    Ok(()) => engine.video_accepted(),
+                    Err(error) => tracing::warn!(%error, "dropping a video record"),
+                },
                 Some(record) if record.kind == RecordKind::AudioCapture => {
                     // The native companion currently captures audio regardless
                     // of the RTSP advertisement; discard it when microphone

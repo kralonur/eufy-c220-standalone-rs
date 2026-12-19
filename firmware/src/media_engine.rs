@@ -41,13 +41,10 @@ const SOCKET_CONNECT_RETRY: Duration = Duration::from_millis(100);
 /// Poll interval while waiting for a gracefully terminating child.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Longest the companion may go without sending a record once video is flowing.
-///
-/// Video arrives at the sensor's frame rate and is never disabled, so a gap this
-/// long means the capture path is wedged with the process still alive. Ending the
-/// read restarts the companion; without it RTSP stays connected with no video
-/// indefinitely. The clock starts at the first video record, so a slow ISP start
-/// is not mistaken for a stall.
+/// Allow a slow ISP start, but not a companion that never produces video.
+const FIRST_VIDEO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Longest gap between video records, even if audio is still flowing.
 #[cfg(not(test))]
 const RECORD_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(test)]
@@ -168,11 +165,40 @@ impl MediaEngineStopHandle {
 /// speaker/night-mode commands back over the same Unix stream.
 pub struct MediaEngine {
     child: Child,
-    socket: UnixStream,
-    /// Whether a video record has arrived, which arms [`RECORD_TIMEOUT`].
-    video_seen: bool,
+    reader: VideoReader,
     commands: MediaEngineHandle,
     stop_handle: MediaEngineStopHandle,
+}
+
+/// A socket inactivity timeout alone cannot catch a stalled encoder: the
+/// microphone runs independently. Bound every read (even a partial payload)
+/// by the same monotonic deadline, renewed only after RTSP accepts video.
+struct VideoReader {
+    socket: UnixStream,
+    deadline: Instant,
+}
+
+impl io::Read for VideoReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.socket.set_read_timeout(Some(remaining))?;
+        self.socket.read(bytes)
+    }
+}
+
+impl VideoReader {
+    fn next_record(&mut self) -> io::Result<Option<MediaRecord>> {
+        read_record(self).map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+                io::ErrorKind::TimedOut,
+                "media engine missed its video deadline; restarting it",
+            ),
+            _ => error,
+        })
+    }
 }
 
 /// Thread-safe writer for commands sent to the media companion.
@@ -230,8 +256,10 @@ impl MediaEngine {
 
         Ok(Self {
             child,
-            socket,
-            video_seen: false,
+            reader: VideoReader {
+                socket,
+                deadline: Instant::now() + FIRST_VIDEO_TIMEOUT,
+            },
             commands: MediaEngineHandle {
                 socket: Arc::new(Mutex::new(command_socket)),
                 next_speaker_timestamp_us: Arc::new(AtomicU64::new(0)),
@@ -242,24 +270,13 @@ impl MediaEngine {
 
     /// Read the next record emitted by the companion.
     pub fn read_record(&mut self) -> io::Result<Option<MediaRecord>> {
-        let record = read_record(&mut self.socket).map_err(|error| {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("media engine sent nothing for {RECORD_TIMEOUT:?}; restarting it"),
-                )
-            } else {
-                error
-            }
-        })?;
-        if !self.video_seen && record.as_ref().is_some_and(|record| record.kind.is_video()) {
-            self.video_seen = true;
-            self.socket.set_read_timeout(Some(RECORD_TIMEOUT))?;
-        }
-        Ok(record)
+        self.reader.next_record()
+    }
+
+    /// Only the consumer knows whether a video record passed codec and
+    /// payload validation. A stream of rejected records is still a stall.
+    pub fn video_accepted(&mut self) {
+        self.reader.deadline = Instant::now() + RECORD_TIMEOUT;
     }
 
     /// Return the command writer used by control and talkback services.
@@ -279,7 +296,7 @@ impl MediaEngine {
 
     /// Stop the companion and reap it before returning.
     pub fn shutdown(&mut self) -> io::Result<()> {
-        let socket_result = self.socket.shutdown(Shutdown::Both);
+        let socket_result = self.reader.socket.shutdown(Shutdown::Both);
         let child_result = terminate_child(&mut self.child);
 
         let result = match (socket_result, child_result) {
@@ -542,6 +559,40 @@ unsafe extern "C" {
 mod tests {
     use super::*;
 
+    #[test]
+    fn audio_and_rejected_video_cannot_extend_the_video_deadline() {
+        let (mut companion, socket) = UnixStream::pair().unwrap();
+        let mut reader = VideoReader {
+            socket,
+            deadline: Instant::now() + FIRST_VIDEO_TIMEOUT,
+        };
+        let mut record = MediaRecord {
+            kind: RecordKind::AudioCapture,
+            codec: 0,
+            keyframe: false,
+            timestamp_us: 1,
+            payload: [1, 2],
+        };
+        for timeout in [FIRST_VIDEO_TIMEOUT, RECORD_TIMEOUT] {
+            let deadline = Instant::now() + timeout;
+            reader.deadline = deadline;
+            for kind in [RecordKind::AudioCapture, RecordKind::VIDEO] {
+                // Codec 0 is invalid for video; the RTSP server rejects it.
+                record.kind = kind;
+                write_record(&record, &mut companion).unwrap();
+                reader.next_record().unwrap().unwrap();
+                assert_eq!(reader.deadline, deadline);
+            }
+        }
+        // Even a socket with data waiting must time out at the deadline.
+        reader.deadline = Instant::now();
+        write_record(&record, &mut companion).unwrap();
+        assert_eq!(
+            reader.next_record().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     /// A companion that sends one video record and then goes silent with its
     /// socket open must be reported, not waited on forever.
     #[test]
@@ -584,6 +635,7 @@ mod tests {
         let mut engine = MediaEngine::start(config, MediaEngineStopHandle::default()).unwrap();
         let first = engine.read_record().unwrap().expect("the video record");
         assert!(first.kind.is_video());
+        engine.video_accepted();
         let started = Instant::now();
         let error = engine
             .read_record()

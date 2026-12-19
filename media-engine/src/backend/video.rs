@@ -20,9 +20,7 @@
 //!   frame at a time in software, by scanning the access unit for an IRAP NAL
 //!   type, which is what [`crate::keyframe::detect`] ports.
 //!
-//! The image path (`start_aiq`, the ISP tuning) is not part of this yet: capture
-//! and encoding do not depend on it, but the picture stays untuned until it
-//! lands, and the reference engine starts it right before the buffers are queued.
+//! The image path starts AIQ between preparation and queueing the buffers.
 
 use crate::client::RecordSink;
 use crate::platform::signal::Shutdown;
@@ -101,10 +99,8 @@ const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 /// Frames between statistics lines (reference value).
 const STATS_INTERVAL: u64 = 75;
 
-/// Consecutive capture failures - an empty poll, a failed dequeue - after which
-/// the device is treated as wedged. At the poll timeout that is about a minute of
-/// no frames at all; a single requeue failure or an error flag on the device would
-/// otherwise make every poll return at once and spin a core forever with no video.
+/// Attempts without a complete encoded frame before restarting the engine.
+/// A successful dequeue alone says nothing about encoder progress.
 const MAX_CONSECUTIVE_CAPTURE_FAILURES: u32 = 20;
 
 /// Pause after a failed dequeue, so a device stuck in an error state is retried
@@ -176,13 +172,6 @@ fn encoder_attributes(fps: u32, bitrate_kbps: u32) -> ChannelAttributes {
     }
 }
 
-/// The open capture and encode path, before its thread starts.
-struct Pipeline {
-    device: CaptureDevice,
-    input: MmzBuffer,
-    channel: EncoderChannel,
-}
-
 /// Everything the capture path takes from the media heap before the ISP starts.
 ///
 /// The reference engine does all of this in `main` and before `start_aiq`: open
@@ -195,9 +184,11 @@ struct Pipeline {
 /// camera showed: silence in the log, no signal, the vendor library exiting.
 /// Preparing first is what makes the difference.
 pub struct VideoPrepared {
+    // Fields drop in declaration order. Stop capture, then destroy the encoder
+    // before freeing the input it can still reference after a stream timeout.
     device: CaptureDevice,
-    input: MmzBuffer,
     channel: EncoderChannel,
+    input: MmzBuffer,
 }
 
 /// Open the capture node, take the input frame and create the encoder channel.
@@ -262,11 +253,11 @@ impl VideoPipeline {
     /// the order the reference engine releases them in.
     pub fn open(
         config: &VideoConfig,
-        prepared: VideoPrepared,
+        mut prepared: VideoPrepared,
         sink: Arc<RecordSink>,
         shutdown: Arc<Shutdown>,
     ) -> Result<Self, Error> {
-        let pipeline = open_pipeline(prepared, config.fps)?;
+        open_pipeline(&mut prepared, config.fps)?;
 
         media_log!(
             "media_video_ready=h265 {}x{} fps={} bitrate={}",
@@ -279,15 +270,10 @@ impl VideoPipeline {
         // The thread body is `'static`, so what it needs is taken by value.
         let fps = config.fps;
 
-        // Declared in release order: the last value declared is dropped first, so
-        // the capture stops first, as in the reference engine's `close_video`, and
-        // the encoder channel is destroyed before the input buffer it may still
-        // reference after a timed-out `get_stream` is freed.
-        let mut input = pipeline.input;
-        let mut channel = pipeline.channel;
-        let mut device = pipeline.device;
+        // Capture the whole owner: closure fields have no guaranteed drop
+        // order, including when thread creation fails.
         let thread = thread::spawn(VIDEO_THREAD, move || {
-            capture_loop(&mut device, &mut input, &mut channel, fps, &sink, &shutdown)
+            capture_loop(&mut prepared, fps, &sink, &shutdown)
         })?;
         Ok(Self { thread })
     }
@@ -307,12 +293,8 @@ impl Drop for VideoPipeline {
 /// This runs after the ISP is up: the reference engine starts AIQ between
 /// preparing and queueing, because the buffers it queues are the ones the ISP
 /// fills.
-fn open_pipeline(prepared: VideoPrepared, fps: u32) -> Result<Pipeline, Error> {
-    let VideoPrepared {
-        mut device,
-        mut input,
-        channel,
-    } = prepared;
+fn open_pipeline(prepared: &mut VideoPrepared, fps: u32) -> Result<(), Error> {
+    let VideoPrepared { device, input, .. } = prepared;
 
     let count = device
         .request_user_buffers(INPUT_BUFFERS)
@@ -353,22 +335,16 @@ fn open_pipeline(prepared: VideoPrepared, fps: u32) -> Result<Pipeline, Error> {
         Err(error) => media_log!("media_capture_request_failed={error}"),
     }
 
-    Ok(Pipeline {
-        device,
-        input,
-        channel,
-    })
+    Ok(())
 }
 
 /// Capture, encode and send frames until asked to stop.
-fn capture_loop(
-    device: &mut CaptureDevice,
-    input: &mut MmzBuffer,
-    channel: &mut EncoderChannel,
-    fps: u32,
-    sink: &RecordSink,
-    shutdown: &Shutdown,
-) {
+fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutdown: &Shutdown) {
+    let VideoPrepared {
+        device,
+        input,
+        channel,
+    } = prepared;
     let mut access_unit = vec![0_u8; MAX_ACCESS_UNIT];
     let mut stream = EncodedStreamBuffer::<MAX_PACKS>::new();
     let mut fallback = Counter::new(MICROSECONDS_PER_SECOND / u64::from(fps.max(1)));
@@ -391,9 +367,11 @@ fn capture_loop(
             break;
         }
 
+        // Every early continue below is a failed attempt, including short
+        // frames, failed encoder calls and incomplete output.
+        consecutive_failures += 1;
         if !matches!(device.wait_readable(POLL_TIMEOUT_MS), Ok(true)) {
             stats.empty += 1;
-            consecutive_failures += 1;
             continue;
         }
 
@@ -403,13 +381,10 @@ fn capture_loop(
                 // A frame that could not be taken is not worth a log line per
                 // frame; the statistics line and the wedge check cover it.
                 stats.empty += 1;
-                consecutive_failures += 1;
                 sleep_us(DEQUEUE_RETRY_PAUSE_US);
                 continue;
             }
         };
-        consecutive_failures = 0;
-
         if (frame.bytes_used as usize) < FRAME_SIZE {
             stats.short += 1;
             requeue(device, input, frame.index);
@@ -477,23 +452,29 @@ fn capture_loop(
         let mut truncated = false;
         for pack in stream.packs() {
             let length = pack.len();
-            if total + length > MAX_ACCESS_UNIT {
+            if length == 0 {
+                continue;
+            }
+            if length > MAX_ACCESS_UNIT - total {
+                stats.oversized += 1;
                 truncated = true;
                 break;
             }
-            // Reading an encoded pack is reading DMA output: invalidate before.
-            let Some(data) = pack.data() else { continue };
+            // A nonempty pack that cannot be mapped leaves a hole in the frame.
+            let Some(data) = pack.data() else {
+                stats.stream_errors += 1;
+                truncated = true;
+                break;
+            };
             access_unit[total..total + data.len()].copy_from_slice(data);
             total += data.len();
         }
         if channel.release_stream(&mut stream).is_err() {
             stats.stream_errors += 1;
         }
-        // A frame larger than the buffer is dropped, not sent cut short: a partial
-        // keyframe would be flagged as one and corrupt every frame that refers to
-        // it. A fresh keyframe is requested so the stream recovers at once.
+        // Never publish a partial frame. Request an IDR so later pictures
+        // don't have to refer to the lost one.
         if truncated {
-            stats.oversized += 1;
             if channel.request_keyframe().is_err() {
                 stats.stream_errors += 1;
             }
@@ -501,6 +482,7 @@ fn capture_loop(
         }
 
         if total > 0 {
+            consecutive_failures = 0;
             stats.captured += 1;
             stats.bytes += total as u64;
             if stats.first_pts_us == 0 {

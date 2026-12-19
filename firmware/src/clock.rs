@@ -20,7 +20,7 @@ const NTP_PORT: u16 = 123;
 /// LI = 0 (no warning), VN = 4 (SNTPv4), Mode = 3 (client).
 const CLIENT_REQUEST: [u8; 48] = {
     let mut request = [0_u8; 48];
-    request[0] = 0x1b;
+    request[0] = 0x23;
     request
 };
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,6 +30,9 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u32 = 30;
 /// Anything before this is a board that has never learned the date.
 const PLAUSIBLE_EPOCH: u64 = 1_577_836_800; // 2020-01-01
+/// End of the deployment window. Without an RTC, era selection must be bounded:
+/// a server stuck at 1970 would otherwise look like a server in 2106.
+const PLAUSIBLE_END: u64 = 3_155_760_000; // 2070-01-01
 /// How wrong the clock may be before a server answer replaces it. The boot
 /// script restores the last known time, and that value can be hours stale while
 /// looking perfectly plausible, so a set clock is not necessarily a right one.
@@ -103,10 +106,28 @@ fn candidates(explicit: Option<&str>) -> Vec<String> {
 
 /// Ask one server for the time. Returns `None` for anything unusable: a short
 /// reply, a kiss-of-death (stratum 0), or a server repeating our own request.
+///
+/// `server` may be an address or a host name; a name is resolved here, so a
+/// router's DNS name works as `NTP_HOST`. The socket is connected to the server,
+/// so the kernel discards datagrams from any other host on the LAN instead of
+/// letting one of them set the clock.
 async fn query(server: &str) -> Option<SystemTime> {
-    let target: SocketAddr = format!("{server}:{NTP_PORT}").parse().ok()?;
+    query_port(server, NTP_PORT).await
+}
+
+/// [`query`] against an explicit port, which the tests need: 123 requires root.
+async fn query_port(server: &str, port: u16) -> Option<SystemTime> {
+    let target: SocketAddr = match format!("{server}:{port}").parse() {
+        Ok(address) => address,
+        Err(_) => tokio::time::timeout(QUERY_TIMEOUT, tokio::net::lookup_host((server, port)))
+            .await
+            .ok()?
+            .ok()?
+            .find(SocketAddr::is_ipv4)?,
+    };
     let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.ok()?;
-    socket.send_to(&CLIENT_REQUEST, target).await.ok()?;
+    socket.connect(target).await.ok()?;
+    socket.send(&CLIENT_REQUEST).await.ok()?;
 
     let mut reply = [0_u8; 48];
     let len = tokio::time::timeout(QUERY_TIMEOUT, socket.recv(&mut reply))
@@ -122,15 +143,22 @@ fn parse_reply(reply: &[u8]) -> Option<SystemTime> {
     }
     let mode = reply[0] & 0x07;
     let stratum = reply[1];
-    // Mode 4 is a server reply, 5 a broadcast; stratum 0 means "do not use me".
-    if !matches!(mode, 4 | 5) || stratum == 0 {
+    // We asked for a unicast server reply. LI=3 and stratum 16 mean the
+    // server is unsynchronised; zero is a kiss-of-death, not a time sample.
+    if mode != 4 || reply[0] >> 6 == 3 || !(1..=15).contains(&stratum) {
         return None;
     }
-    let seconds = u32::from_be_bytes(reply[40..44].try_into().ok()?) as u64;
-    if seconds <= NTP_EPOCH_OFFSET {
+    let seconds = u64::from(u32::from_be_bytes(reply[40..44].try_into().ok()?));
+    if seconds == 0 {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(seconds - NTP_EPOCH_OFFSET))
+    // The 32-bit seconds field wraps in February 2036. Only one of these
+    // interpretations can fall in our deployment window.
+    let unix = [seconds, seconds + (1_u64 << 32)]
+        .into_iter()
+        .filter_map(|ntp| ntp.checked_sub(NTP_EPOCH_OFFSET))
+        .find(|unix| (PLAUSIBLE_EPOCH..PLAUSIBLE_END).contains(unix))?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(unix))
 }
 
 /// Step the system clock. Only root can do this, and this service runs as root.
@@ -177,7 +205,9 @@ fn persist_last_known_time() {
     }
 }
 
-/// Sync the clock once, retrying while the network comes up.
+/// Sync the clock once, retrying while the network comes up. After a successful
+/// sync this keeps running, refreshing the stored last-known time every
+/// [`MIN_PERSIST_INTERVAL_SECS`] so a power cut restores a recent time.
 ///
 /// Candidates are rebuilt on every attempt: the default route, and with it the
 /// gateway, only exists once the Wi-Fi interface is up, which is exactly when
@@ -217,9 +247,14 @@ pub async fn sync_until_set(explicit: Option<String>) {
                 tracing::warn!(server = %server, "could not set the system clock");
             }
             // Persist even when the clock was already close: the stored value is
-            // what the next boot restores, and it is rate-limited anyway.
+            // what the next boot restores, and it is rate-limited anyway. Then
+            // keep refreshing it: written once, it would be as stale as the
+            // camera's uptime when power is next lost.
             persist_last_known_time();
-            return;
+            loop {
+                tokio::time::sleep(Duration::from_secs(MIN_PERSIST_INTERVAL_SECS)).await;
+                persist_last_known_time();
+            }
         }
         if attempt < attempts {
             tokio::time::sleep(RETRY_INTERVAL).await;
@@ -263,8 +298,23 @@ mod tests {
         let mut reply = vec![0_u8; 48];
         reply[0] = 0x24; // LI = 0, VN = 4, Mode = 4 (server)
         reply[1] = 2; // stratum
+        // Truncation to the 32-bit field is what a real server sends after 2036.
         reply[40..44].copy_from_slice(&((unix_seconds + NTP_EPOCH_OFFSET) as u32).to_be_bytes());
         reply
+    }
+
+    #[test]
+    fn reads_timestamps_across_the_2036_rollover() {
+        for unix in [
+            2_085_978_495_u64,
+            // 2_085_978_496 itself is all-zero on the wire, which is also how a
+            // server says "no time", so it is the one second this cannot read.
+            2_085_978_497,
+            2_200_000_000,
+        ] {
+            let parsed = parse_reply(&reply_for(unix)).expect("a valid reply");
+            assert_eq!(parsed.duration_since(UNIX_EPOCH).unwrap().as_secs(), unix);
+        }
     }
 
     #[test]
@@ -283,9 +333,21 @@ mod tests {
         kiss_of_death[1] = 0; // stratum 0
         assert!(parse_reply(&kiss_of_death).is_none(), "kiss of death");
         let mut mirrored = reply_for(1_609_459_200);
-        mirrored[0] = 0x1b; // our own request echoed back
+        mirrored[0] = CLIENT_REQUEST[0];
         assert!(parse_reply(&mirrored).is_none(), "client mode reply");
-        assert!(parse_reply(&[0_u8; 48]).is_none(), "no timestamp");
+        assert!(
+            parse_reply(&reply_for(2_085_978_496)).is_none(),
+            "no timestamp"
+        );
+        for stale in [0, 946_684_800, PLAUSIBLE_EPOCH - 1] {
+            assert!(parse_reply(&reply_for(stale)).is_none(), "stale {stale}");
+        }
+        for (flags, stratum) in [(0xe4, 2), (0x24, 16), (0x24, 255), (0x25, 2)] {
+            let mut reply = reply_for(1_800_000_000);
+            reply[0] = flags;
+            reply[1] = stratum;
+            assert!(parse_reply(&reply).is_none(), "{flags:x} stratum {stratum}");
+        }
     }
 
     #[test]
@@ -294,5 +356,42 @@ mod tests {
                       wlan0\t00000000\t0102A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
         assert_eq!(gateway_from(routes).as_deref(), Some("192.168.2.1"));
         assert_eq!(gateway_from("Iface\tDestination\tGateway\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    /// A one-shot SNTP server answering with `unix`, on a free port. It is bound
+    /// before this returns, so a query sent at once cannot arrive before it
+    /// listens - the race a fixed port and a yield left open.
+    async fn sntp_server(unix: u64) -> (u16, tokio::task::JoinHandle<()>) {
+        let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        (port, tokio::spawn(serve_once(socket, unix)))
+    }
+
+    async fn serve_once(socket: tokio::net::UdpSocket, unix: u64) {
+        let mut request = [0_u8; 48];
+        let (_, from) = socket.recv_from(&mut request).await.unwrap();
+        let mut reply = [0_u8; 48];
+        reply[0] = 0x24;
+        reply[1] = 2;
+        reply[40..44].copy_from_slice(&((unix + NTP_EPOCH_OFFSET) as u32).to_be_bytes());
+        socket.send_to(&reply, from).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_host_name_is_resolved() {
+        let (port, server) = sntp_server(1_800_000_000).await;
+        let when = query_port("localhost", port)
+            .await
+            .expect("localhost should answer");
+        assert_eq!(
+            when.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_800_000_000
+        );
+        server.await.unwrap();
     }
 }

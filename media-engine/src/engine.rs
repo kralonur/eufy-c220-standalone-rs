@@ -203,6 +203,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.shutdown.clear_listener();
         self.remove_socket_file();
     }
 }

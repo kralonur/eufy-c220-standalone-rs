@@ -59,7 +59,9 @@ use alloc::boxed::Box;
 /// freed memory, and this function is the last thing a normal run does.
 pub fn run(config: EngineConfig, backend: &mut dyn Backend) -> Result<(), Error> {
     let engine: &'static mut Engine = Box::leak(Box::new(Engine::bind(&config)?));
-    platform::signal::install(engine.shutdown())?;
+    // SAFETY: the leaked engine retains its Arc<Shutdown> for the process
+    // lifetime, including on partial signal installation failure.
+    unsafe { platform::signal::install(engine.shutdown()) }?;
     media_log!(
         "media_engine_ready=1 socket={} device={} codec=h265",
         config.socket_path,

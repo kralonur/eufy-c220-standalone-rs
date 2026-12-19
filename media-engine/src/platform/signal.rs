@@ -10,7 +10,7 @@
 
 use super::Error;
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
 /// The stop signal the daemon uses for a graceful shutdown.
 const SIGTERM: c_int = libc::SIGTERM;
@@ -23,6 +23,7 @@ pub struct Shutdown {
     stop: AtomicBool,
     listener_fd: AtomicI32,
     client_fd: AtomicI32,
+    wakeups: AtomicUsize,
 }
 
 impl Shutdown {
@@ -32,6 +33,7 @@ impl Shutdown {
             stop: AtomicBool::new(false),
             listener_fd: AtomicI32::new(-1),
             client_fd: AtomicI32::new(-1),
+            wakeups: AtomicUsize::new(0),
         }
     }
 
@@ -47,18 +49,19 @@ impl Shutdown {
     /// a signal handler.
     pub fn request(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wakeups.fetch_add(1, Ordering::SeqCst);
         for descriptor in [
             self.listener_fd.load(Ordering::SeqCst),
             self.client_fd.load(Ordering::SeqCst),
         ] {
             if descriptor >= 0 {
                 // SAFETY: `shutdown(2)` takes only integers and is async-signal-
-                // safe. A stale descriptor yields EBADF/ENOTSOCK, which is ignored;
-                // owners clear registrations before closing, which limits (but
-                // cannot fully exclude) hitting a reused descriptor number.
+                // safe. Owners unregister sockets and wait for any wakeup
+                // holding the old number before close.
                 unsafe { libc::shutdown(descriptor, libc::SHUT_RDWR) };
             }
         }
+        self.wakeups.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Remember the listening socket so a stop can wake `accept`.
@@ -73,7 +76,21 @@ impl Shutdown {
 
     /// Forget the connected socket after a session ended.
     pub fn clear_client(&self) {
-        self.client_fd.store(-1, Ordering::SeqCst);
+        self.unregister(&self.client_fd);
+    }
+
+    pub(crate) fn clear_listener(&self) {
+        self.unregister(&self.listener_fd);
+    }
+
+    fn unregister(&self, descriptor: &AtomicI32) {
+        descriptor.store(-1, Ordering::SeqCst);
+        // Only the socket owner waits, never a signal handler. In the global
+        // SeqCst order a concurrent wakeup either sees -1 or has incremented
+        // this counter before our store and must finish before the fd closes.
+        while self.wakeups.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -91,9 +108,10 @@ impl Default for Shutdown {
 /// `SIGPIPE` is ignored so that writing to a daemon that has already gone away
 /// returns `EPIPE` instead of killing the engine.
 ///
-/// `shutdown` must outlive the process, which it does: the caller keeps it for
-/// the whole run.
-pub fn install(shutdown: &Shutdown) -> Result<(), Error> {
+/// # Safety
+/// `shutdown` must stay at the same address until process exit, even if a later
+/// signal registration fails. The handler retains its address.
+pub unsafe fn install(shutdown: &Shutdown) -> Result<(), Error> {
     HANDLER_STATE.store(
         shutdown as *const Shutdown as *mut Shutdown,
         Ordering::SeqCst,
@@ -121,7 +139,17 @@ const FATAL_SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, li
 
 /// Log which signal killed the process, then die the way it would have.
 extern "C" fn handle_fatal(signal: c_int) {
-    crate::platform::media_log!("media_signal={signal}");
+    // No formatting or allocation in a fault handler. These are the Linux
+    // signal numbers on the camera and the host.
+    let line: &[u8] = match signal {
+        libc::SIGSEGV => b"media_signal=11\n",
+        libc::SIGBUS => b"media_signal=7\n",
+        libc::SIGILL => b"media_signal=4\n",
+        libc::SIGABRT => b"media_signal=6\n",
+        _ => b"media_signal=unknown\n",
+    };
+    // SAFETY: write is async-signal-safe and the bytes are static.
+    unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
     // SAFETY: `signal` and `raise` are async-signal-safe and take only integers;
     // restoring SIG_DFL before re-raising makes the process die of this signal
     // instead of re-entering this handler.
@@ -183,6 +211,18 @@ mod tests {
         assert!(!shutdown.requested());
         shutdown.request();
         assert!(shutdown.requested());
+    }
+
+    #[test]
+    fn a_stop_handle_cannot_wake_a_listener_after_its_engine_is_dropped() {
+        let engine = crate::engine::Engine::bind(&crate::cli::EngineConfig {
+            socket_path: socket_path("stop-handle"),
+            ..Default::default()
+        })
+        .unwrap();
+        let handle = engine.stop_handle();
+        drop(engine);
+        assert_eq!(handle.listener_fd.load(Ordering::SeqCst), -1);
     }
 
     #[test]

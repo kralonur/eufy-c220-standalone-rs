@@ -233,12 +233,13 @@ pub fn path(variable: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Serialises the tests that change this process's environment.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn unset_credentials_leave_auth_disabled() {

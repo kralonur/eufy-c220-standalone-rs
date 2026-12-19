@@ -103,21 +103,56 @@ impl MqttConfig {
         }
         // The camera's own derived name makes the client id unique per camera, which
         // is what keeps two cameras from displacing each other on the broker.
-        let client_id = format!("eufy-c220-{}", security::host_label("HOST_NAME", "c220")?);
+        let host_label = security::host_label("HOST_NAME", "c220")?;
+        let client_id = format!("eufy-c220-{host_label}");
+        let prefix = topic_prefix(TOPIC_PREFIX_ENV, DEFAULT_TOPIC_PREFIX)?;
+        // The boot script names each camera from its board serial, so this only
+        // happens with no board identity at all. Two such cameras would share one
+        // client id - the broker disconnects each in turn - and one set of topics.
+        if host_label == "c220" && prefix == DEFAULT_TOPIC_PREFIX {
+            warn!(
+                "MQTT is using the default camera name and topic prefix; a second camera \
+                 configured the same way would displace this one on the broker"
+            );
+        }
         Ok(Some(Self {
             host,
             port,
             username,
             password,
             ca_file,
-            topic_prefix: environment(TOPIC_PREFIX_ENV)?
-                .unwrap_or_else(|| DEFAULT_TOPIC_PREFIX.to_string()),
-            discovery_prefix: environment(DISCOVERY_PREFIX_ENV)?
-                .unwrap_or_else(|| DEFAULT_DISCOVERY_PREFIX.to_string()),
+            topic_prefix: prefix,
+            discovery_prefix: topic_prefix(DISCOVERY_PREFIX_ENV, DEFAULT_DISCOVERY_PREFIX)?,
             discovery_enabled: security::flag(DISCOVERY_ENV, false)?,
             client_id,
         }))
     }
+}
+
+/// A topic prefix from the environment, or `default`.
+///
+/// The prefix is used in subscriptions and pasted into the discovery JSON, so it is
+/// held to plain topic levels: a `+` or `#` would subscribe to wildcards, an empty
+/// level or surrounding `/` would publish to topics the broker refuses - failing
+/// the session every reconnect - and a `"` would break every discovery document.
+fn topic_prefix(variable: &str, default: &str) -> io::Result<String> {
+    let Some(value) = environment(variable)? else {
+        return Ok(default.to_string());
+    };
+    let value = value.trim();
+    let valid = value.split('/').all(|level| {
+        !level.is_empty()
+            && level
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    });
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{variable} must be topic levels of A-Z a-z 0-9 _ - . joined by /"),
+        ));
+    }
+    Ok(value.to_string())
 }
 
 fn require_ca_file(ca_file: Option<PathBuf>) -> io::Result<PathBuf> {
@@ -145,6 +180,17 @@ fn environment(variable: &str) -> io::Result<Option<String>> {
             io::ErrorKind::InvalidInput,
             format!("{variable} is not valid UTF-8"),
         )),
+    }
+}
+
+/// Queue one retained publish without waiting for room. See
+/// [`MqttTask::publish_state`] for why it must not wait.
+fn publish(client: &AsyncClient, topic: String, payload: impl Into<Vec<u8>>) {
+    if client
+        .try_publish(topic, QoS::AtLeastOnce, true, payload)
+        .is_err()
+    {
+        warn!("MQTT request queue full; this update is dropped and resent next tick");
     }
 }
 
@@ -256,26 +302,34 @@ impl MqttTask {
                 event = eventloop.poll() => match event? {
                     Event::Incoming(Incoming::ConnAck(_)) => {
                         info!(host = %self.config.host, port = self.config.port, "MQTT connected");
-                        client
-                            .publish(format!("{prefix}/availability"), QoS::AtLeastOnce, true, "online")
-                            .await?;
+                        client.try_publish(
+                            format!("{prefix}/availability"),
+                            QoS::AtLeastOnce,
+                            true,
+                            "online",
+                        )?;
                         // Every connection, not just the first: the messages are retained
                         // and idempotent, so a broker that lost its retained store - or that
                         // was only just granted write access to the discovery prefix - repairs
                         // itself on the camera's next reconnect instead of waiting for a reboot.
                         if self.config.discovery_enabled {
-                            self.publish_discovery(&client).await?;
+                            self.publish_discovery(&client);
                         }
-                        self.publish_state(&client).await?;
+                        self.publish_state(&client).await;
+                    }
+                    // A retained command would run again on every reconnect - a
+                    // calibration sweep after each restart - so only live ones count.
+                    Event::Incoming(Incoming::Publish(publish)) if publish.retain => {
+                        warn!(topic = %publish.topic, "ignoring a retained MQTT command");
                     }
                     Event::Incoming(Incoming::Publish(publish)) => {
                         self.handle_command(&publish.topic, &publish.payload).await;
-                        self.publish_state(&client).await?;
+                        self.publish_state(&client).await;
                     }
                     _ => {}
                 },
                 _ = ticker.tick() => {
-                    self.publish_state(&client).await?;
+                    self.publish_state(&client).await;
                 }
             }
         }
@@ -298,8 +352,16 @@ impl MqttTask {
         match name {
             "ptz/set" => {
                 self.cancel_hold();
-                let body =
-                    format!(r#"{{"direction":"{value}","degrees":30,"speed":{COMMAND_SPEED}}}"#);
+                // Checked before it is formatted into JSON, so a payload cannot add
+                // fields of its own.
+                let direction = value.to_ascii_lowercase();
+                let ("left" | "right" | "up" | "down" | "stop") = direction.as_str() else {
+                    warn!(%value, "ptz/set takes left, right, up, down or stop");
+                    return;
+                };
+                let body = format!(
+                    r#"{{"direction":"{direction}","degrees":30,"speed":{COMMAND_SPEED}}}"#
+                );
                 self.report("ptz/set", ptz_move(&self.control, body.as_bytes()).await);
             }
             "ptz/hold" => match value {
@@ -407,32 +469,32 @@ impl MqttTask {
     ///
     /// Telemetry is the same document `/status` serves, so the card and the Home
     /// Assistant integration cannot be told different things about one camera.
-    async fn publish_state(&self, client: &AsyncClient) -> Result<(), rumqttc::ClientError> {
+    ///
+    /// Publishes are queued without waiting. The request queue is only drained by
+    /// the event loop this task polls, so awaiting room in it from here deadlocked
+    /// the session after a burst of commands. Every state topic is retained and
+    /// republished on the next tick, so a round dropped because the queue is full
+    /// costs at most one telemetry interval.
+    async fn publish_state(&self, client: &AsyncClient) {
         let prefix = &self.config.topic_prefix;
         let telemetry = response_body(&status_response(&self.control).await).to_string();
         let streaming = telemetry.contains(r#""status":"streaming""#);
-        client
-            .publish(
-                format!("{prefix}/status"),
-                QoS::AtLeastOnce,
-                true,
-                if streaming { "streaming" } else { "starting" },
-            )
-            .await?;
+        publish(
+            client,
+            format!("{prefix}/status"),
+            if streaming { "streaming" } else { "starting" },
+        );
 
         let talkback = response_body(&talkback_status_response(&self.control)).to_string();
-        client
-            .publish(
-                format!("{prefix}/talkback/state"),
-                QoS::AtLeastOnce,
-                true,
-                if talkback.contains(r#""talking":true"#) {
-                    "ON"
-                } else {
-                    "OFF"
-                },
-            )
-            .await?;
+        publish(
+            client,
+            format!("{prefix}/talkback/state"),
+            if talkback.contains(r#""talking":true"#) {
+                "ON"
+            } else {
+                "OFF"
+            },
+        );
 
         // Reported from the same document, so the state topic cannot disagree with
         // the telemetry about what the camera was last told.
@@ -442,14 +504,7 @@ impl MqttTask {
             .and_then(|rest| rest.split('"').next())
             .unwrap_or("auto")
             .to_string();
-        client
-            .publish(
-                format!("{prefix}/night_mode/state"),
-                QoS::AtLeastOnce,
-                true,
-                mode,
-            )
-            .await?;
+        publish(client, format!("{prefix}/night_mode/state"), mode);
 
         // What the infrared is doing, as opposed to what it was told to do: in
         // automatic mode the mode above stays `auto` all night, so a switch
@@ -458,28 +513,17 @@ impl MqttTask {
             .split(r#""night_vision":{"active":"#)
             .nth(1)
             .is_some_and(|rest| rest.starts_with("true"));
-        client
-            .publish(
-                format!("{prefix}/night_vision/state"),
-                QoS::AtLeastOnce,
-                true,
-                if night_vision { "ON" } else { "OFF" },
-            )
-            .await?;
+        publish(
+            client,
+            format!("{prefix}/night_vision/state"),
+            if night_vision { "ON" } else { "OFF" },
+        );
 
-        client
-            .publish(
-                format!("{prefix}/status/json"),
-                QoS::AtLeastOnce,
-                true,
-                telemetry,
-            )
-            .await?;
-        Ok(())
+        publish(client, format!("{prefix}/status/json"), telemetry);
     }
 
     /// Publish Home Assistant discovery documents, one per entity.
-    async fn publish_discovery(&self, client: &AsyncClient) -> Result<(), rumqttc::ClientError> {
+    fn publish_discovery(&self, client: &AsyncClient) {
         let prefix = &self.config.topic_prefix;
         let discovery = &self.config.discovery_prefix;
         let device = format!(
@@ -560,16 +604,12 @@ impl MqttTask {
         // integration. The id has to stay stable across restarts, because it is what
         // the registry keys on.
         for (component, object, payload) in entities {
-            client
-                .publish(
-                    format!("{discovery}/{component}/{prefix}/{object}/config"),
-                    QoS::AtLeastOnce,
-                    true,
-                    payload,
-                )
-                .await?;
+            publish(
+                client,
+                format!("{discovery}/{component}/{prefix}/{object}/config"),
+                payload,
+            );
         }
         info!(prefix = %discovery, "published Home Assistant discovery");
-        Ok(())
     }
 }

@@ -161,7 +161,8 @@ reapply on later boots. Docker/VLAN clients may need explicit DNS or hosts entri
 One `KEY=value` per line. First occurrence wins; surrounding spaces and enclosing
 double quotes are stripped. Usernames: 1–32 of `A-Z a-z 0-9 . _ @ -`.
 Passwords: 1–128 characters, no control characters, double quotes or backslashes.
-SSID: 1–32; WPA passphrase: normally 8–63 characters. Port: 1–65535.
+SSID: 1–32; WPA passphrase: normally 8–63 characters. RTSPS port: 1–65535,
+except 23 (maintenance) and 8080 (HTTPS).
 `HOST_NAME`: one DNS label, at most 63 characters, letters/digits/inner hyphens;
 `.local` is stripped. `NTP_HOST`: at most 64 of `A-Z a-z 0-9 . : -`.
 

@@ -33,6 +33,7 @@ HTTP_USER=
 HTTP_PASSWORD=
 RTSP_USER=
 RTSP_PASSWORD=
+RTSPS_PORT=322
 
 # Erase block size of the board's SPI flash, from /proc/mtd on the camera.
 ERASE_BLOCK_BYTES=65536
@@ -114,6 +115,17 @@ load_credentials() {
     fi
     HTTP_USER=$(value_of STANDALONE_HTTP_USERNAME "$config")
     RTSP_USER=$(value_of STANDALONE_RTSP_USERNAME "$config")
+    configured=$(value_of STANDALONE_RTSPS_PORT "$config" | sed "s/^[\"']//;s/[\"']\$//")
+    if [ -n "$configured" ]; then
+        RTSPS_PORT=$(printf '%s' "$configured" | sed 's/^0*//')
+        case $RTSPS_PORT in
+            ''|*[!0-9]*|23|8080) fail credentials "invalid RTSPS port"; exit 1 ;;
+        esac
+        if ! [ "$RTSPS_PORT" -le 65535 ] 2>/dev/null; then
+            fail credentials "invalid RTSPS port"
+            exit 1
+        fi
+    fi
     [ -r "$NVRAM_DIR/standalone_http_password" ] && \
         HTTP_PASSWORD=$(cat "$NVRAM_DIR/standalone_http_password")
     [ -r "$NVRAM_DIR/standalone_rtsp_password" ] && \
@@ -166,9 +178,9 @@ check_health() {
 }
 
 check_ports() {
-    check_one_port 322 open
+    check_one_port "$RTSPS_PORT" open
     check_one_port 8080 open
-    check_one_port 554 closed
+    if [ "$RTSPS_PORT" != 554 ]; then check_one_port 554 closed; fi
 }
 
 # The maintenance shell is the last thing checked, because it is the one port the
@@ -208,11 +220,12 @@ check_status() {
     fi
     dropped=0
     case $body in *'"status":"streaming"'*) ;; *) dropped=1 ;; esac
-    case $body in *'"enabled":true'*) ;; *) dropped=1 ;; esac
+    case $body in *'"api_tls":{"enabled":true'*) ;; *) dropped=1 ;; esac
+    case $body in *'"rtsp":"rtsps://'*":$RTSPS_PORT/live\""*) ;; *) dropped=1 ;; esac
     if [ "$dropped" -eq 0 ]; then
         pass status "streaming, TLS enabled"
     else
-        fail status "not streaming or TLS disabled: $body"
+        fail status "not streaming, TLS disabled or wrong RTSPS endpoint"
     fi
 }
 
@@ -225,12 +238,13 @@ check_rtsps() {
     # ffprobe cannot verify a self-signed peer, so verification is off and the
     # probe is only used to prove the stream set.
     output=$(timeout 60 ffprobe -hide_banner -tls_verify 0 -rtsp_transport tcp \
-        -timeout 15000000 -i "rtsps://$(url_encode "$RTSP_USER"):$(url_encode "$RTSP_PASSWORD")@$CAMERA:322/live" 2>&1) || true
+        -timeout 15000000 -i "rtsps://$(url_encode "$RTSP_USER"):$(url_encode "$RTSP_PASSWORD")@$CAMERA:$RTSPS_PORT/live" 2>&1) || true
     streams=$(printf '%s' "$output" | grep -c 'Stream #' || true)
     if printf '%s' "$output" | grep -q 'Video: hevc'; then
         pass rtsps "HEVC video with $streams stream(s) in total"
     else
-        fail rtsps "no HEVC video stream: $(printf '%s' "$output" | head -n 2 | tr '\n' ' ')"
+        # ffprobe diagnostics can include the entire URL with credentials.
+        fail rtsps "no HEVC video stream on port $RTSPS_PORT"
     fi
 }
 

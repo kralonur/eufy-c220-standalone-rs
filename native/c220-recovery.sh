@@ -225,7 +225,8 @@ port_is_valid() {
     esac
     [ "$1" -ge 1 ] 2>/dev/null || return 1
     [ "$1" -le 65535 ] 2>/dev/null || return 1
-    return 0
+    # Leave the maintenance shell and HTTPS control ports available.
+    [ "$1" -ne 23 ] && [ "$1" -ne 8080 ]
 }
 
 # An address or host name for the LAN time server: enough for IPv4, a zone id or a
@@ -306,7 +307,7 @@ apply_provision_file() {
     if [ -z "$rtsps_port" ]; then
         rtsps_port=$DEFAULT_RTSPS_PORT
     elif ! port_is_valid "$rtsps_port"; then
-        log_message "provision.txt rejected: RTSPS_PORT must be between 1 and 65535"
+        log_message "provision.txt rejected: RTSPS_PORT must be between 1 and 65535, except 23 and 8080"
         return 1
     fi
     if [ -n "$ntp_host" ] && ! host_is_valid "$ntp_host"; then

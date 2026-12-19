@@ -216,6 +216,10 @@ class Work:
                 if words:
                     auth[key.strip()] = words[0]
         self.http_user = auth["STANDALONE_HTTP_USERNAME"]
+        port = auth.get("STANDALONE_RTSPS_PORT") or "322"
+        require(re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) <= 65535
+                and int(port) not in (23, 8080), "invalid RTSPS port")
+        self.rtsps_port = int(port)
         names = [value for kind, value in
                  ssl._ssl._test_decode_cert(str(self.cert)).get("subjectAltName", [])
                  if kind == "DNS" and value not in ("localhost", "localhost.localdomain")]
@@ -627,6 +631,9 @@ def step_verify(work: Work, relay_ssh: str | None, relay_pin: str | None) -> Non
         status = json.loads(work.request("status"))
         require(status.get("status") == "streaming"
                 and status.get("api_tls", {}).get("enabled") is True, "not streaming over TLS")
+        endpoint = status.get("endpoints", {}).get("rtsp", "")
+        require(endpoint.startswith("rtsps://") and endpoint.endswith(f":{work.rtsps_port}/live"),
+                "unexpected RTSPS endpoint")
         write_json(work.path("status-after.private.json"), status)
         print(f"PASS: flash, binaries, owner and protected files, one engine, no fatal "
               f"signals, amplifier off; PTZ at pan {position.get('pan')} tilt {position.get('tilt')}.")
@@ -637,11 +644,13 @@ def step_verify(work: Work, relay_ssh: str | None, relay_pin: str | None) -> Non
     finally:
         q.close()
     time.sleep(1)
-    ports = {str(p): port_open(work.camera, p) for p in (23, 554, 322, 8080)}
+    expected = {23: False, 554: False, 8080: True}
+    expected[work.rtsps_port] = True
+    ports = {port: port_open(work.camera, port) for port in expected}
     write_json(work.path("ports-after.json"), ports)
-    require(ports == {"23": False, "554": False, "322": True, "8080": True}, f"port map {ports}")
+    require(ports == expected, f"port map {ports}")
     require(json.loads(work.request("healthz")).get("ready") is True, "not ready at the end")
-    print("PASS: maintenance and plaintext ports closed, HTTPS and RTSPS open.")
+    print(f"PASS: maintenance closed, HTTPS and RTSPS ({work.rtsps_port}) open.")
 
 
 def check_relay(work: Work, host: str, pin: str | None) -> None:

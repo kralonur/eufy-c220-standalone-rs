@@ -86,6 +86,7 @@
           cargo-binutils
           cargo-deny # advisories, licences and sources; deny.toml
           shellcheck # the camera scripts, as POSIX sh
+          socat # a stand-in media engine in the firmware tests
         ];
 
       pkgsFor =

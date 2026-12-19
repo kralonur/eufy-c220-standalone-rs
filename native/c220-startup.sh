@@ -18,8 +18,9 @@ INSECURE_MARKER=/home/nvram/system/.standalone_insecure_bringup
 LOG_FILE=/tmp/c220-firmware.log
 RESTART_DELAY_SECONDS=1
 # Allow the media engine to release Rockchip MPP channels before forcing a
-# recovery kill. A SIGKILL can leave a channel registered until reboot.
-MEDIA_STOP_GRACE_SECONDS=3
+# recovery kill. A SIGKILL can leave a channel registered until reboot. Matches
+# SHUTDOWN_GRACE in firmware/src/media_engine.rs, which explains the figure.
+MEDIA_STOP_GRACE_SECONDS=8
 umask 077
 MAX_LOG_BYTES=524288
 
@@ -31,6 +32,22 @@ trim_log() {
     if [ -f "$LOG_FILE" ] && [ "$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)" -gt "$MAX_LOG_BYTES" ]; then
         tail -n 1000 "$LOG_FILE" >"$LOG_FILE.tmp" 2>/dev/null &&
             mv -f "$LOG_FILE.tmp" "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+# The firmware holds the log open for as long as it runs, so the rename in
+# trim_log would leave it writing to an unlinked file that still fills /tmp,
+# which is RAM. While it runs, the log is instead cut down in place: the
+# firmware's descriptor was opened for append, so after a truncate its next
+# write lands at the new end. Lines written between the copy and the truncate
+# are lost, which is acceptable for a size bound on a debug log.
+LOG_TRIM_INTERVAL_SECONDS=60
+trim_log_in_place() {
+    if [ -f "$LOG_FILE" ] && [ "$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)" -gt "$MAX_LOG_BYTES" ]; then
+        # Bytes, not lines: one runaway line must not defeat the bound.
+        tail -c $((MAX_LOG_BYTES / 2)) "$LOG_FILE" >"$LOG_FILE.keep" 2>/dev/null &&
+            cat "$LOG_FILE.keep" >"$LOG_FILE" 2>/dev/null
+        rm -f "$LOG_FILE.keep"
     fi
 }
 
@@ -313,7 +330,20 @@ while :; do
         log_message "no tinymix binary; the microphone keeps the codec default"
     fi
 
-    "$FIRMWARE" >>"$LOG_FILE" 2>&1
+    # In the background, so the log can be bounded while it runs. Liveness is
+    # checked every second, so a crash is still restarted as promptly as before.
+    "$FIRMWARE" >>"$LOG_FILE" 2>&1 &
+    firmware_pid=$!
+    seconds=0
+    while kill -0 "$firmware_pid" 2>/dev/null; do
+        sleep 1
+        seconds=$((seconds + 1))
+        if [ "$seconds" -ge "$LOG_TRIM_INTERVAL_SECONDS" ]; then
+            trim_log_in_place
+            seconds=0
+        fi
+    done
+    wait "$firmware_pid"
     status=$?
     log_message "c220-firmware exited status=$status; restarting"
     stop_media_processes

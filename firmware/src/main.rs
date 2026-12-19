@@ -436,15 +436,20 @@ fn run_media_loop(
     let result = (|| -> std::io::Result<()> {
         while !stop.load(Ordering::Acquire) {
             match engine.read_record()? {
+                // A record the RTSP side rejects is the engine's content, not a
+                // broken connection: one odd record is dropped, and only a
+                // failure to read ends this loop and restarts the services.
                 Some(record) if record.kind.is_video() => {
-                    rtsp.push_video_record(record)?;
+                    if let Err(error) = rtsp.push_video_record(record) {
+                        tracing::warn!(%error, "dropping a video record");
+                    }
                 }
                 Some(record) if record.kind == RecordKind::AudioCapture => {
                     // The native companion currently captures audio regardless
                     // of the RTSP advertisement; discard it when microphone
                     // streaming is not opted in instead of stopping the loop.
-                    if audio_enabled {
-                        rtsp.push_audio_record(record)?;
+                    if audio_enabled && let Err(error) = rtsp.push_audio_record(record) {
+                        tracing::warn!(%error, "dropping an audio record");
                     }
                 }
                 Some(record) if record.kind == RecordKind::NightMode => {

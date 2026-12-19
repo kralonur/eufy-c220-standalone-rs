@@ -41,8 +41,26 @@ const SOCKET_CONNECT_RETRY: Duration = Duration::from_millis(100);
 /// Poll interval while waiting for a gracefully terminating child.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Longest the companion may go without sending a record once video is flowing.
+///
+/// Video arrives at the sensor's frame rate and is never disabled, so a gap this
+/// long means the capture path is wedged with the process still alive. Ending the
+/// read restarts the companion; without it RTSP stays connected with no video
+/// indefinitely. The clock starts at the first video record, so a slow ISP start
+/// is not mistaken for a stall.
+#[cfg(not(test))]
+const RECORD_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const RECORD_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Grace period for the companion to deinitialize Rockchip media resources.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+///
+/// Longer than the engine's worst-case join: a stalled encoder holds the video
+/// thread for its send and stream timeouts (2 s + 3 s) and the night thread can
+/// be mid-sample, so a shorter grace sends SIGKILL during teardown and leaves the
+/// encoder channel registered until reboot. Keep in step with
+/// `MEDIA_STOP_GRACE_SECONDS` in native/c220-startup.sh.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 
 /// POSIX signal used for graceful process termination.
 const SIGTERM: i32 = 15;
@@ -151,6 +169,8 @@ impl MediaEngineStopHandle {
 pub struct MediaEngine {
     child: Child,
     socket: UnixStream,
+    /// Whether a video record has arrived, which arms [`RECORD_TIMEOUT`].
+    video_seen: bool,
     commands: MediaEngineHandle,
     stop_handle: MediaEngineStopHandle,
 }
@@ -211,6 +231,7 @@ impl MediaEngine {
         Ok(Self {
             child,
             socket,
+            video_seen: false,
             commands: MediaEngineHandle {
                 socket: Arc::new(Mutex::new(command_socket)),
                 next_speaker_timestamp_us: Arc::new(AtomicU64::new(0)),
@@ -221,7 +242,24 @@ impl MediaEngine {
 
     /// Read the next record emitted by the companion.
     pub fn read_record(&mut self) -> io::Result<Option<MediaRecord>> {
-        read_record(&mut self.socket)
+        let record = read_record(&mut self.socket).map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("media engine sent nothing for {RECORD_TIMEOUT:?}; restarting it"),
+                )
+            } else {
+                error
+            }
+        })?;
+        if !self.video_seen && record.as_ref().is_some_and(|record| record.kind.is_video()) {
+            self.video_seen = true;
+            self.socket.set_read_timeout(Some(RECORD_TIMEOUT))?;
+        }
+        Ok(record)
     }
 
     /// Return the command writer used by control and talkback services.
@@ -503,6 +541,58 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A companion that sends one video record and then goes silent with its
+    /// socket open must be reported, not waited on forever.
+    #[test]
+    fn a_companion_that_stops_sending_is_reported() {
+        let directory = std::env::temp_dir().join(format!("c220-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket_path = directory.join("media.sock");
+        let record = MediaRecord {
+            kind: RecordKind::VIDEO,
+            codec: 2,
+            keyframe: true,
+            timestamp_us: 1,
+            payload: vec![0, 0, 0, 1, 0x26],
+        };
+        let mut bytes = Vec::new();
+        write_record(&record, &mut bytes).unwrap();
+        std::fs::write(directory.join("record.bin"), &bytes).unwrap();
+        // Listen, send the record, then hold the connection open and say nothing.
+        let program = directory.join("engine.sh");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nexec socat UNIX-LISTEN:{},unlink-early SYSTEM:'cat {}; sleep 30'\n",
+                socket_path.display(),
+                directory.join("record.bin").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let config = MediaEngineConfig {
+            program,
+            socket_path,
+            ..MediaEngineConfig::default()
+        };
+
+        let mut engine = MediaEngine::start(config, MediaEngineStopHandle::default()).unwrap();
+        let first = engine.read_record().unwrap().expect("the video record");
+        assert!(first.kind.is_video());
+        let started = Instant::now();
+        let error = engine
+            .read_record()
+            .expect_err("a silent companion must be reported");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < RECORD_TIMEOUT * 5);
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn defaults_match_validated_camera_paths() {

@@ -92,7 +92,10 @@ consume_insecure_marker() {
         rm -f "$INSECURE_MARKER"
         return 1
     fi
-    rm -f "$INSECURE_MARKER"
+    if ! rm -f "$INSECURE_MARKER"; then
+        log_message "cannot remove one-boot bring-up marker; refusing plaintext"
+        return 1
+    fi
     return 0
 }
 

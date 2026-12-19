@@ -293,7 +293,10 @@ flowchart TD
 | No boot / unreadable home | Card/button cannot repair missing startup code. Use [hardware recovery](camera-internals.md#no-boot-recovery). |
 
 The 5-second action fires while holding; continuing to 10 seconds resets too. The
-5-second rescue profile lasts for this boot only: a reboot returns to the stored
+button does not open a new shell on the old LAN. The Wi-Fi loop picks up the
+rescue profile on its next check and waits for the rescue association and an
+IPv4 address before starting Telnet. Allow up to two retry intervals (about
+30 seconds) plus DHCP. The profile lasts for this boot only: a reboot returns to the stored
 network.
 Rescue is a **client network**, not an AP hosted by the camera. Without a card,
 use its shell to repair protected NVRAM configuration and the Wi-Fi profile at

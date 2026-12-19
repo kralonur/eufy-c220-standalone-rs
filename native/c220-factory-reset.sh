@@ -22,7 +22,13 @@ DRY_RUN=${DRY_RUN:-0}
 # Everything this deployment provisioned. Glob-free and explicit so the list can
 # be reviewed, with the MQTT backups handled separately below.
 PROVISIONED_FILES="
-$NV/standalone_auth.conf
+/home/nvram/fs_config/wpa_supplicant.conf
+/home/nvram/config/eufy_wifi.conf
+/home/nvram/config/eufy_wifi_configured
+/var/run/wpa_supplicant/wpa_supplicant.conf
+/tmp/c220-rescue-wpa_supplicant.conf
+$NV/.standalone_rtsp_cert.pem.tmp
+$NV/.standalone_rtsp_key.pem.tmp
 $NV/standalone_rtsp_cert.pem
 $NV/standalone_rtsp_key.pem
 $NV/standalone_rtsp_password
@@ -38,28 +44,38 @@ $NV/.standalone_speaker_enable
 $NV/.standalone_insecure_bringup
 $NV/.maintenance_enable
 $NV/.last_known_time
-$NV/standalone_mqtt.conf.bak-r17
-/home/nvram/fs_config/wpa_supplicant.conf
-/home/nvram/config/eufy_wifi.conf
-/home/nvram/config/eufy_wifi_configured
-/var/run/wpa_supplicant/wpa_supplicant.conf
 "
 
 if [ "$DRY_RUN" = 1 ]; then
     printf 'factory reset dry run; would remove:\n'
-    for file in $PROVISIONED_FILES; do
-        [ -e "$file" ] && printf '  %s\n' "$file"
-    done
-    exit 0
+elif ! grep -qs ' /home/nvram jffs2 rw,' /proc/mounts; then
+    echo 'factory reset failed: NVRAM is not mounted read-write' >&2
+    exit 1
 fi
 
+remove_file() {
+    if [ "$DRY_RUN" = 1 ]; then
+        if [ -e "$1" ] || [ -L "$1" ]; then printf '  %s\n' "$1"; fi
+    elif ! rm -f "$1"; then
+        echo "factory reset failed: cannot remove $1; not rebooting" >&2
+        exit 1
+    fi
+}
+
+# Recovery writes sibling .tmp files; the firmware stages TLS in hidden
+# siblings (listed explicitly above). Both can survive interrupted writes.
 for file in $PROVISIONED_FILES; do
-    rm -f "$file"
+    remove_file "$file.tmp"
+    remove_file "$file"
 done
-# Any other MQTT configuration backup the previous owner left behind.
 for file in "$NV"/standalone_mqtt.conf.bak-*; do
-    [ -e "$file" ] && rm -f "$file"
+    remove_file "$file"
 done
+# A missing security config enables the provisioning shell on boot. Remove
+# it last, never before the old owner's network has been removed.
+remove_file "$NV/standalone_auth.conf.tmp"
+remove_file "$NV/standalone_auth.conf"
+[ "$DRY_RUN" = 1 ] && exit 0
 
 # Make sure the removals are on the flash before the reboot.
 sync

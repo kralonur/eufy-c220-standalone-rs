@@ -12,8 +12,6 @@
 RESCUE_CONFIG=/home/nvram/system/standalone_rescue.conf
 RESCUE_SSID_DEFAULT=RescueAP
 RESCUE_PSK_DEFAULT=12345678
-# Where the running supplicant reads its configuration from.
-RESCUE_RUNTIME=/var/run/wpa_supplicant/wpa_supplicant.conf
 # The stored copy the Wi-Fi bootstrap reads on the next boot.
 RESCUE_STORED=/home/nvram/fs_config/wpa_supplicant.conf
 # A rescue profile for this boot only. The Wi-Fi bootstrap prefers it over the
@@ -56,41 +54,31 @@ rescue_psk() {
     printf '%s' "$psk"
 }
 
-# Write the rescue network as the active supplicant profile. `persist` is 1 to
-# also store it in NVRAM (so the next boot reconnects) and 0 to keep it runtime
-# only.
+# Publish a complete profile directly. Only the Wi-Fi loop writes the running
+# supplicant's configuration; using that file as scratch races a reconnect.
 rescue_write_profile() {
     persist=${1:-0}
     ssid=$(rescue_ssid)
     psk=$(rescue_psk)
-    mkdir -p /var/run/wpa_supplicant || return 1
-    {
-        echo 'ctrl_interface=/var/run/wpa_supplicant'
-        echo 'update_config=1'
-        echo 'network={'
-        printf 'ssid="%s"\n' "$ssid"
-        printf 'key_mgmt=WPA-PSK\npsk="%s"\n' "$psk"
-        echo 'pairwise=CCMP TKIP'
-        echo 'group=CCMP TKIP WEP104 WEP40'
-        echo 'scan_ssid=1'
-        echo '}'
-    } >"$RESCUE_RUNTIME" || return 1
     if [ "$persist" = 1 ]; then
         mkdir -p /home/nvram/fs_config || return 1
-        # Written beside the target and renamed, so a power cut leaves either the
-        # old profile or the new one, never an empty file.
-        cp -f "$RESCUE_RUNTIME" "$RESCUE_STORED.tmp" || return 1
-        mv -f "$RESCUE_STORED.tmp" "$RESCUE_STORED" || return 1
+        target=$RESCUE_STORED
     else
-        cp -f "$RESCUE_RUNTIME" "$RESCUE_BOOT_PROFILE" || return 1
+        target=$RESCUE_BOOT_PROFILE
     fi
-    return 0
+    (umask 077; cat >"$target.tmp" <<EOF
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+network={
+id_str="c220-rescue"
+ssid="$ssid"
+key_mgmt=WPA-PSK
+psk="$psk"
+pairwise=CCMP TKIP
+group=CCMP TKIP WEP104 WEP40
+scan_ssid=1
 }
-
-# Restart the link so a new profile takes effect, instead of waiting for the
-# bootstrap to notice the old association still looks healthy.
-rescue_restart_wifi() {
-    killall wpa_supplicant_nl80211 2>/dev/null
-    killall udhcpc 2>/dev/null
-    return 0
+EOF
+    ) || return 1
+    mv -f "$target.tmp" "$target"
 }

@@ -85,8 +85,18 @@ connect() {
     udhcpc -i wlan0 &
 }
 
+# An address alone can be left over from the owner's LAN. The supplicant
+# must report a completed association with the tagged rescue network.
+rescue_connected() {
+    status=$(/usr/bin/wpa_cli -p /var/run/wpa_supplicant -i wlan0 status 2>/dev/null) || return 1
+    printf '%s\n' "$status" | grep -qx 'wpa_state=COMPLETED' &&
+        printf '%s\n' "$status" | grep -qx 'id_str=c220-rescue'
+}
+
 trim_log
 log_message "Wi-Fi bootstrap started"
+active_profile=$PROFILE
+rescue_shell_started=0
 
 while :; do
     if ! wait_for_interface; then
@@ -107,13 +117,26 @@ while :; do
         continue
     fi
 
-    if wlan0_has_address && supplicant_running; then
+    if [ "$active_profile" = "$source_profile" ] && wlan0_has_address && supplicant_running; then
+        if [ "$source_profile" != "$RESCUE_BOOT_PROFILE" ] || [ "$rescue_shell_started" = 1 ]; then
+            sleep "$RETRY_SECONDS"
+            continue
+        fi
+        if rescue_connected && [ -x /usr/sbin/telnetd ]; then
+            /usr/sbin/telnetd -p 23 -l /bin/sh >/dev/null 2>&1 &
+            rescue_shell_started=1
+            log_message "rescue associated: maintenance shell started for this boot"
+            continue
+        fi
+    fi
+
+    if ! (umask 077; mkdir -p /var/run/wpa_supplicant &&
+        cat "$source_profile" >"$RUNTIME.tmp" && mv -f "$RUNTIME.tmp" "$RUNTIME"); then
+        log_message "could not install $source_profile; retrying"
         sleep "$RETRY_SECONDS"
         continue
     fi
-
-    mkdir -p /var/run/wpa_supplicant
-    cp -f "$source_profile" "$RUNTIME"
+    active_profile=$source_profile
     log_message "connecting with $source_profile"
     connect >>"$LOG_FILE" 2>&1
     if wlan0_has_address; then

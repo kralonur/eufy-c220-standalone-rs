@@ -57,14 +57,8 @@ trigger_rescue() {
         log_message "could not write the rescue profile"
         return 1
     fi
-    # A shell for this boot only: the reader is holding the camera, which is the
-    # same trust level as inserting a card.
-    if [ -x /usr/sbin/telnetd ]; then
-        /usr/sbin/telnetd -p 23 -l /bin/sh >/dev/null 2>&1 &
-        log_message "maintenance shell started on port 23 for this boot"
-    fi
-    rescue_restart_wifi
-    log_message "Wi-Fi restarted for the rescue network"
+    # The Wi-Fi loop switches profiles and starts the shell only after the
+    # rescue association completes. Never open it on the previous network.
     return 0
 }
 
@@ -80,8 +74,10 @@ trigger_factory_reset() {
     fi
     # The script syncs and reboots, so the log line above is the last thing this
     # boot records. Rescuing first is harmless: the reset removes that profile.
-    DRY_RUN=0 "$FACTORY_RESET"
-    return 0
+    if ! DRY_RUN=0 "$FACTORY_RESET" >>"$LOG_FILE" 2>&1; then
+        log_message "factory reset failed; check provisioning before rebooting"
+        return 1
+    fi
 }
 
 if [ ! -r "$ADC" ]; then

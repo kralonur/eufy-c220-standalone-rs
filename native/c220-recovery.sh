@@ -56,7 +56,6 @@ MAINTENANCE_TXT="$SD_MOUNT/maintenance.txt"
 CARD_CERT="$SD_MOUNT/cert.pem"
 CARD_KEY="$SD_MOUNT/key.pem"
 PROFILE=/home/nvram/fs_config/wpa_supplicant.conf
-RUNTIME=/var/run/wpa_supplicant/wpa_supplicant.conf
 SYSTEM_DIR=/home/nvram/system
 SECURITY_CONFIG=$SYSTEM_DIR/standalone_auth.conf
 RTSP_PASSWORD_FILE=$SYSTEM_DIR/standalone_rtsp_password
@@ -111,6 +110,8 @@ value_is_safe() {
 # the new one, never an empty or partial one. The content comes from stdin.
 replace_file() {
     target=$1
+    # Otherwise mv can silently put the staging file inside a directory.
+    [ ! -d "$target" ] || return 1
     (umask 077; cat >"$target.tmp") || { rm -f "$target.tmp"; return 1; }
     mv -f "$target.tmp" "$target"
 }
@@ -119,7 +120,7 @@ write_profile() {
     mode=$1
     ssid=$2
     psk=$3
-    mkdir -p /var/run/wpa_supplicant || return 1
+    mkdir -p /home/nvram/fs_config || return 1
     {
         echo 'ctrl_interface=/var/run/wpa_supplicant'
         echo 'update_config=1'
@@ -140,9 +141,7 @@ write_profile() {
         esac
         echo 'scan_ssid=1'
         echo '}'
-    } >"$RUNTIME" || return 1
-    # The bootstrap reads the NVRAM copy, so that is the one that must survive.
-    replace_file "$PROFILE" <"$RUNTIME" || return 1
+    } | replace_file "$PROFILE" || return 1
     return 0
 }
 
@@ -267,6 +266,10 @@ write_secret() {
 # their own certificate authority.
 install_card_certificate() {
     if [ -f "$CARD_CERT" ] && [ -f "$CARD_KEY" ]; then
+        if [ ! -s "$CARD_CERT" ] || [ ! -s "$CARD_KEY" ]; then
+            log_message "empty card certificate or key; neither installed"
+            return 1
+        fi
         replace_file "$KEY_FILE" <"$CARD_KEY" || { log_message "card key could not be installed"; return 1; }
         chmod 600 "$KEY_FILE" || return 1
         replace_file "$CERT_FILE" <"$CARD_CERT" || { log_message "card certificate could not be installed"; return 1; }
@@ -320,7 +323,7 @@ apply_provision_file() {
         log_message "provision.txt rejected: password files could not be written"
         return 1
     fi
-    install_card_certificate
+    install_card_certificate || return 1
 
     # The config is written last: it is what makes the firmware accept the files
     # above, so it never points at a password file that does not exist yet.
@@ -348,7 +351,7 @@ apply_provision_file() {
     log_message "security config written: RTSP_USER=$rtsp_user HTTP_USER=$http_user RTSPS_PORT=$rtsps_port${host_name:+ HOST_NAME=$host_name}"
 
     if [ -n "$(value_of SSID "$PROVISION_TXT")" ]; then
-        apply_network_file "provision.txt" "$PROVISION_TXT"
+        apply_network_file "provision.txt" "$PROVISION_TXT" || return 1
     fi
     log_message "provision.txt applied"
     return 0
@@ -425,6 +428,7 @@ mount_card() {
     done
 }
 
+card_ready=1
 if grep -qs " $SD_MOUNT " /proc/mounts; then
     log_message "card already mounted at $SD_MOUNT"
 elif [ -f "$PROVISION_TXT" ] || [ -f "$WIFI_TXT" ] || [ -f "$MAINTENANCE_TXT" ]; then
@@ -433,13 +437,12 @@ elif [ -f "$PROVISION_TXT" ] || [ -f "$WIFI_TXT" ] || [ -f "$MAINTENANCE_TXT" ];
     # empty, so the mount below is still the normal path.
     log_message "using the card files already present in $SD_MOUNT"
 else
-    # No card. This does not end the script: an unprovisioned camera still has to
-    # leave a way in, and that happens below. Every card file is read from the
-    # mount point, so with nothing mounted the card sections do nothing.
-    mount_card || true
+    # A timed-out kernel mount can finish after TERM. Do not probe that
+    # directory again this boot, even if files appear during fallback.
+    mount_card || card_ready=0
 fi
 
-if [ -f "$MAINTENANCE_TXT" ]; then
+if [ "$card_ready" = 1 ] && [ -f "$MAINTENANCE_TXT" ]; then
     if [ -x /usr/sbin/telnetd ]; then
         /usr/sbin/telnetd -p 23 -l /bin/sh &
         log_message "maintenance.txt present: root shell started on port 23 for this boot"
@@ -451,17 +454,12 @@ fi
 # Provisioning runs first so a card that carries a full configuration applies it
 # before the firmware starts, and so the narrower wifi.txt below still wins when
 # someone uses one card for both.
-provision_applied=0
-if [ -f "$PROVISION_TXT" ]; then
-    if apply_provision_file; then
-        provision_applied=1
-    fi
+if [ "$card_ready" = 1 ] && [ -f "$PROVISION_TXT" ]; then
+    apply_provision_file || log_message "provision.txt incomplete; check credentials and network"
 fi
 
-if [ -f "$WIFI_TXT" ]; then
+if [ "$card_ready" = 1 ] && [ -f "$WIFI_TXT" ]; then
     apply_network_file "wifi.txt" "$WIFI_TXT"
-elif [ "$provision_applied" = 0 ]; then
-    log_message "no wifi.txt or provision.txt on the card"
 fi
 
 # No security config means the firmware refuses to start any service, so the shell

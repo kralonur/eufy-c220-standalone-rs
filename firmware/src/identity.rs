@@ -91,6 +91,7 @@ pub fn ensure_self_signed(
                 && crate::tls::build_acceptor(&staged, key_file).is_ok()
             {
                 std::fs::rename(staged, cert_file)?;
+                sync_parent(cert_file)?;
                 return Ok(Outcome::Existing);
             }
             return Err(io::Error::new(
@@ -199,8 +200,21 @@ fn generate_and_write(cert_file: &Path, key_file: &Path, names: &[String]) -> io
     }
     stage_file(&cert_stage, &certificate.pem(), CERT_MODE)?;
     stage_file(&key_stage, &signing_key.serialize_pem(), KEY_MODE)?;
+    // Persist the recovery certificate's directory entry before making
+    // the key visible, even when the key lives in a different directory.
+    sync_parent(cert_file)?;
     std::fs::rename(key_stage, key_file)?;
-    std::fs::rename(cert_stage, cert_file)
+    sync_parent(key_file)?;
+    std::fs::rename(cert_stage, cert_file)?;
+    sync_parent(cert_file)
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
 }
 
 fn temporary_path(path: &Path) -> io::Result<PathBuf> {
@@ -238,10 +252,9 @@ fn stage_file(temporary: &Path, contents: &str, mode: u32) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         let mut file = options.open(temporary)?;
         file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
         #[cfg(unix)]
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        Ok(())
+        file.sync_all()
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);

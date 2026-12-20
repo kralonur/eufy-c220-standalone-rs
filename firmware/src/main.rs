@@ -80,6 +80,20 @@ const DISCOVERY_ADDRESS_POLL: Duration = Duration::from_millis(500);
 const STANDALONE_AUDIO_MARKER: &str = "/home/nvram/system/.standalone_audio_enable";
 
 fn main() {
+    // Card recovery must check the staged pair before publishing any files.
+    // Do not start a runtime, touch hardware or generate a replacement identity.
+    let mut args = std::env::args_os().skip(1);
+    if let Some(mode) = args.next() {
+        if mode == "--check-tls"
+            && let (Some(cert), Some(key), None) = (args.next(), args.next(), args.next())
+        {
+            if tls::build_acceptor(Path::new(&cert), Path::new(&key)).is_err() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        std::process::exit(2);
+    }
     initialize_logging();
     install_crypto_provider();
     if let Err(error) = run() {

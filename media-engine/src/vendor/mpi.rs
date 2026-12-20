@@ -811,6 +811,33 @@ impl core::fmt::Debug for AudioInput {
     }
 }
 
+/// RK_DEF_ERR(RK_ID_AENC, RK_ERR_LEVEL_ERROR, RK_ERR_BUF_EMPTY).
+const AENC_BUF_EMPTY: i32 = (0xa000_800e_u32 | ((ID_AENC as u32) << 16)) as i32;
+
+/// Only an empty queue or a timed wait is normal. Preserve other vendor
+/// statuses intact for the capture thread's diagnostics.
+fn audio_available(status: i32) -> Result<bool, Error> {
+    match status {
+        RK_SUCCESS => Ok(true),
+        AENC_BUF_EMPTY => Ok(false),
+        code if code == -libc::ETIMEDOUT || code == -libc::EAGAIN => Ok(false),
+        code => Err(Error::from_vendor_status(code)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn microphone_timeout_does_not_mask_device_failure() {
+    assert_eq!(audio_available(0), Ok(true));
+    assert_eq!(audio_available(0xa00c_800e_u32 as i32), Ok(false));
+    assert_eq!(audio_available(-libc::ETIMEDOUT), Ok(false));
+    let failure = 0xa00c_8003_u32 as i32;
+    assert_eq!(
+        audio_available(failure).unwrap_err().vendor_status(),
+        Some(failure)
+    );
+}
+
 /// An owned audio encoder channel.
 pub struct AudioEncoder {
     channel: c_int,
@@ -844,10 +871,9 @@ impl AudioEncoder {
 
     /// Take the next encoded block, waiting up to `timeout_ms`.
     ///
-    /// `None` covers a timeout, a failed read and an empty block alike: the
-    /// reference engine treats every one of those the same way, by going round
-    /// again.
-    pub fn next_block(&mut self, timeout_ms: i32) -> Option<AudioBlock<'_>> {
+    /// `Ok(None)` is a timed-out wait; malformed streams and failed reads are
+    /// errors so a failing device cannot busy-loop the capture thread.
+    pub fn next_block(&mut self, timeout_ms: i32) -> Result<Option<AudioBlock<'_>>, Error> {
         let mut stream = AudioStream {
             block: ptr::null_mut(),
             length: 0,
@@ -857,19 +883,22 @@ impl AudioEncoder {
         };
         // SAFETY: `stream` is a writable `#[repr(C)]` local, live for the call;
         // the channel was created in `open` and is not destroyed before `Drop`.
-        if unsafe { RK_MPI_AENC_GetStream(self.channel, &mut stream, timeout_ms) } != RK_SUCCESS {
-            return None;
+        let status = unsafe { RK_MPI_AENC_GetStream(self.channel, &mut stream, timeout_ms) };
+        if !audio_available(status)? {
+            return Ok(None);
         }
-        if stream.block.is_null() || stream.length == 0 {
-            // SAFETY: `stream` is the description `GetStream` just filled in and
-            // has not been released; it is returned exactly once here.
-            unsafe { RK_MPI_AENC_ReleaseStream(self.channel, &mut stream) };
-            return None;
-        }
-        Some(AudioBlock {
+        // Own every successful read before validation, including broken blocks.
+        let block = AudioBlock {
             encoder: self,
             stream,
-        })
+        };
+        if block.stream.block.is_null() || block.stream.length == 0 {
+            return Err(Error::from_errno(libc::EIO));
+        }
+        if block.stream.length as usize > AUDIO_MAX_PAYLOAD {
+            return Err(Error::from_errno(libc::EMSGSIZE));
+        }
+        Ok(Some(block))
     }
 }
 
@@ -905,16 +934,16 @@ impl AudioBlock<'_> {
     /// The encoder wrote this block, so unlike a captured video frame there is no
     /// device-side cache to invalidate before reading it - the reference engine
     /// reads it directly too.
-    pub fn data(&self) -> &[u8] {
+    pub fn data(&self) -> Result<&[u8], Error> {
         // SAFETY: `stream.block` was checked non-null in `next_block` and stays
         // owned by this unreleased stream while `&self` is borrowed.
         let pointer = unsafe { RK_MPI_MB_Handle2VirAddr(self.stream.block) } as *const u8;
         if pointer.is_null() {
-            return &[];
+            return Err(Error::from_errno(libc::EIO));
         }
         // SAFETY: the block holds `length` bytes that stay valid until the stream
         // is released, which cannot happen while this borrow exists.
-        unsafe { core::slice::from_raw_parts(pointer, self.stream.length as usize) }
+        Ok(unsafe { core::slice::from_raw_parts(pointer, self.stream.length as usize) })
     }
 
     /// The device timestamp, or 0 when the encoder did not provide one.

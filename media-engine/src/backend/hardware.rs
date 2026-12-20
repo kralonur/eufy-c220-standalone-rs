@@ -21,6 +21,7 @@
 //! * A malformed or undecodable block is logged and dropped, and the session
 //!   continues: the daemon is not told, exactly as the reference engine does it.
 
+use super::capture::{CaptureClock, capture_retry_us};
 use super::image::{ImagePath, NightMonitor};
 use super::video::{VideoConfig, VideoPipeline, VideoPrepared};
 use super::{Backend, NightState};
@@ -30,15 +31,14 @@ use crate::gpio::OutputPin;
 use crate::platform::signal::Shutdown;
 use crate::platform::sync::Mutex;
 use crate::platform::thread::{self, Thread};
-use crate::platform::{Error, media_log};
-use crate::pts::Counter;
+use crate::platform::{Error, media_log, sleep_us};
 use crate::vendor::fdk::{Decoded, Decoder};
 use crate::vendor::mpi::{
     self, ALAW_ENCODER_ATTRIBUTES, AUDIO_BIT_WIDTH_16, AUDIO_CHN_MODE_DEFAULT, AUDIO_FRAME_SAMPLES,
-    AUDIO_LOOPBACK_NONE, AUDIO_MAX_PAYLOAD, AUDIO_SAMPLE_RATE_8000, AUDIO_SAMPLE_RATE_16000,
-    AUDIO_SOUND_MODE_MONO, AUDIO_SOUND_MODE_STEREO, AUDIO_TRACK_FRONT_LEFT, AUDIO_TRACK_OUT_STEREO,
-    AudioAttributes, AudioEncoder, AudioInput, AudioOutput, AudioOutputChannelParams, Channel,
-    ExternalBlock, ID_AENC, ID_AI, INPUT_CHANNEL_PARAMS, MAX_AUDIO_CARD_NAME, SoundCard,
+    AUDIO_LOOPBACK_NONE, AUDIO_SAMPLE_RATE_8000, AUDIO_SAMPLE_RATE_16000, AUDIO_SOUND_MODE_MONO,
+    AUDIO_SOUND_MODE_STEREO, AUDIO_TRACK_FRONT_LEFT, AUDIO_TRACK_OUT_STEREO, AudioAttributes,
+    AudioEncoder, AudioInput, AudioOutput, AudioOutputChannelParams, Channel, ExternalBlock,
+    ID_AENC, ID_AI, INPUT_CHANNEL_PARAMS, MAX_AUDIO_CARD_NAME, SoundCard,
 };
 use alloc::ffi::CString;
 use alloc::string::String;
@@ -80,10 +80,6 @@ const MAX_DECODE_ATTEMPTS: usize = 64;
 /// How long the capture thread waits for one encoded block, in milliseconds
 /// (reference value).
 const CAPTURE_TIMEOUT_MS: i32 = 1000;
-
-/// Timestamp step the capture path falls back to when the encoder reports none,
-/// in microseconds: 20 ms, the length of one G.711 frame at 8 kHz.
-const CAPTURE_FALLBACK_STEP_US: u64 = 20_000;
 
 /// Name the capture thread carries in `/proc`.
 const MICROPHONE_THREAD: &str = "c220-microphone";
@@ -394,6 +390,22 @@ fn open_capture_device(card: &str) -> Result<AudioInput, Error> {
     )
 }
 
+/// Release the vendor stream before backing off, even on a mapping error.
+fn forward_block(
+    encoder: &mut AudioEncoder,
+    sink: &RecordSink,
+    clock: &mut CaptureClock,
+) -> Result<bool, Error> {
+    let Some(block) = encoder.next_block(CAPTURE_TIMEOUT_MS)? else {
+        return Ok(false);
+    };
+    let bytes = block.data()?;
+    let timestamp = clock.timestamp(block.timestamp(), bytes.len());
+    // A detached daemon isn't a capture fault; the session handles disconnects.
+    let _ = sink.send(RecordKind::AUDIO_CAPTURE, 0, false, timestamp, bytes);
+    Ok(true)
+}
+
 /// Send captured blocks to the daemon until asked to stop.
 fn forward_captured_audio(
     input: AudioInput,
@@ -401,26 +413,30 @@ fn forward_captured_audio(
     sink: &RecordSink,
     shutdown: &Shutdown,
 ) {
-    let mut fallback = Counter::new(CAPTURE_FALLBACK_STEP_US);
-
+    let mut clock = CaptureClock::default();
+    let mut failures = 0_u32;
     while !shutdown.requested() {
-        let Some(block) = encoder.next_block(CAPTURE_TIMEOUT_MS) else {
-            continue;
-        };
-        let bytes = block.data();
-        let length = bytes.len();
-        // The encoder usually stamps blocks; when it does not, the engine counts
-        // 20 ms frames itself - the length of one G.711 block at 8 kHz, which is
-        // also how the daemon splits a record into RTSP frames.
-        // Anchored to the last real stamp, as video is: restarting the count at
-        // zero would make the RTSP audio clock jump back.
-        let timestamp =
-            fallback.capture_or_advance((block.timestamp() != 0).then(|| block.timestamp()));
-        if length > 0 && length <= AUDIO_MAX_PAYLOAD {
-            // A failed send means the daemon went away; the session thread notices
-            // that too and detaches the sink, so this is not worth a log line per
-            // frame, exactly as in the reference engine.
-            let _ = sink.send(RecordKind::AUDIO_CAPTURE, 0, false, timestamp, bytes);
+        match forward_block(&mut encoder, sink, &mut clock) {
+            Ok(true) => {
+                if failures != 0 {
+                    media_log!("media_audio_capture_recovered=1 failures={failures}");
+                    failures = 0;
+                }
+            }
+            // Some versions can report an empty queue immediately.
+            Ok(false) => sleep_us(10_000),
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                let delay = capture_retry_us(failures);
+                if failures.is_power_of_two() {
+                    media_log!(
+                        "media_audio_capture_error={error} failures={failures} retry_us={delay}"
+                    );
+                }
+                if !shutdown.requested() {
+                    sleep_us(delay);
+                }
+            }
         }
     }
 

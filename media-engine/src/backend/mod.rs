@@ -12,6 +12,8 @@ use crate::platform::signal::Shutdown;
 use alloc::sync::Arc;
 
 pub mod aac;
+#[cfg(any(test, all(target_arch = "arm", feature = "hardware")))]
+mod capture;
 #[cfg(all(target_arch = "arm", feature = "hardware"))]
 mod hardware;
 #[cfg(all(target_arch = "arm", feature = "hardware"))]

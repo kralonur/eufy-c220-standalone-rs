@@ -191,6 +191,20 @@ pub struct VideoPrepared {
     input: MmzBuffer,
 }
 
+impl VideoPrepared {
+    // Only called before streaming or after DQBUF returned our sole buffer.
+    fn queue_input(&mut self) -> Result<(), Error> {
+        let input = self.input.as_mut_slice();
+        // SAFETY: the MMZ mapping is stable across moves of VideoPrepared and
+        // sized for the validated NV12 format. Capture owns it exclusively until
+        // index zero is dequeued. On any exit (including failed startup), field
+        // drop order releases the device before freeing the mapping.
+        unsafe { self.device.queue(0, input.as_mut_ptr(), input.len()) }.inspect_err(|error| {
+            media_log!("media_video_qbuf_error={error}");
+        })
+    }
+}
+
 /// Open the capture node, take the input frame and create the encoder channel.
 pub fn prepare(config: &VideoConfig) -> Result<VideoPrepared, Error> {
     let device = CaptureDevice::open(&config.device).inspect_err(|error| {
@@ -215,6 +229,8 @@ pub fn prepare(config: &VideoConfig) -> Result<VideoPrepared, Error> {
         || pix_mp.height != HEIGHT
         || pix_mp.pixel_format != v4l2::PIX_FMT_NV12
         || pix_mp.num_planes != 1
+        || pix_mp.plane_fmt[0].size_image as usize > FRAME_SIZE
+        || pix_mp.plane_fmt[0].bytes_per_line > WIDTH
     {
         media_log!("media_video_format_unsupported=1");
         return Err(Error::from_errno(libc::EINVAL));
@@ -294,9 +310,8 @@ impl Drop for VideoPipeline {
 /// preparing and queueing, because the buffers it queues are the ones the ISP
 /// fills.
 fn open_pipeline(prepared: &mut VideoPrepared, fps: u32) -> Result<(), Error> {
-    let VideoPrepared { device, input, .. } = prepared;
-
-    let count = device
+    let count = prepared
+        .device
         .request_user_buffers(INPUT_BUFFERS)
         .inspect_err(|error| {
             media_log!("media_video_reqbufs_error={error}");
@@ -305,11 +320,8 @@ fn open_pipeline(prepared: &mut VideoPrepared, fps: u32) -> Result<(), Error> {
         media_log!("media_video_reqbufs_error={count} buffers");
         return Err(Error::from_errno(libc::ENOMEM));
     }
-    device
-        .queue(0, input.as_mut_slice().as_mut_ptr(), FRAME_SIZE)
-        .inspect_err(|error| {
-            media_log!("media_video_qbuf_error={error}");
-        })?;
+    prepared.queue_input()?;
+    let device = &mut prepared.device;
     device.start_streaming().inspect_err(|error| {
         media_log!("media_video_streamon_error={error}");
     })?;
@@ -340,11 +352,6 @@ fn open_pipeline(prepared: &mut VideoPrepared, fps: u32) -> Result<(), Error> {
 
 /// Capture, encode and send frames until asked to stop.
 fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutdown: &Shutdown) {
-    let VideoPrepared {
-        device,
-        input,
-        channel,
-    } = prepared;
     let mut access_unit = vec![0_u8; MAX_ACCESS_UNIT];
     let mut stream = EncodedStreamBuffer::<MAX_PACKS>::new();
     let mut fallback = Counter::new(MICROSECONDS_PER_SECOND / u64::from(fps.max(1)));
@@ -370,6 +377,7 @@ fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutd
         // Every early continue below is a failed attempt, including short
         // frames, failed encoder calls and incomplete output.
         consecutive_failures += 1;
+        let device = &mut prepared.device;
         if !matches!(device.wait_readable(POLL_TIMEOUT_MS), Ok(true)) {
             stats.empty += 1;
             continue;
@@ -385,14 +393,20 @@ fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutd
                 continue;
             }
         };
+        if frame.index != 0 {
+            media_log!("media_video_unexpected_index={}", frame.index);
+            shutdown.request();
+            break;
+        }
         if (frame.bytes_used as usize) < FRAME_SIZE {
             stats.short += 1;
-            requeue(device, input, frame.index);
+            let _ = prepared.queue_input();
             continue;
         }
 
         // The ISP wrote the frame past the CPU cache, so write it back before the
         // encoder reads it.
+        let input = &mut prepared.input;
         input.flush();
 
         let pts_us = fallback.capture_or_advance(frame.timestamp_us());
@@ -428,12 +442,14 @@ fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutd
             reserved: 0,
         };
 
+        let channel = &mut prepared.channel;
+
         // SAFETY: `info` names `input`'s live block, its plane addresses are the
         // two NV12 planes inside that `FRAME_SIZE` mapping, and `input` is only
         // requeued to the capture device after the call returns.
         if unsafe { channel.send_frame(&info, SEND_TIMEOUT_MS) }.is_err() {
             stats.send_errors += 1;
-            requeue(device, input, frame.index);
+            let _ = prepared.queue_input();
             sleep_us(SEND_RETRY_PAUSE_US);
             continue;
         }
@@ -442,7 +458,8 @@ fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutd
         // The buffer goes back as soon as the encoder has taken its copy, whether
         // or not the output was ready: the reference engine requeues here too, so
         // a failing encoder cannot stall capture.
-        requeue(device, input, frame.index);
+        let _ = prepared.queue_input();
+        let channel = &mut prepared.channel;
         if collected.is_err() {
             stats.stream_errors += 1;
             continue;
@@ -500,18 +517,6 @@ fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutd
                 &access_unit[..total],
             );
         }
-    }
-}
-
-/// Give the capture buffer back to the driver.
-fn requeue(device: &mut CaptureDevice, input: &mut MmzBuffer, index: u32) {
-    if device
-        .queue(index, input.as_mut_slice().as_mut_ptr(), FRAME_SIZE)
-        .is_err()
-    {
-        // Nothing useful is left to do with a device that will not take its
-        // buffer back; the next poll or dequeue reports the real failure.
-        media_log!("media_video_qbuf_error=1");
     }
 }
 

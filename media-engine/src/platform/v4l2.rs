@@ -476,11 +476,29 @@ impl CaptureDevice {
         Ok(buffers.count)
     }
 
-    /// Hand a queued buffer back to the driver, ready for capture.
-    pub fn queue(&self, index: u32, pointer: *mut u8, length: usize) -> Result<(), Error> {
+    /// Lend a USERPTR buffer to the driver for asynchronous capture.
+    ///
+    /// # Safety
+    ///
+    /// For a non-null pointer and nonzero length fitting `u32`, the caller must
+    /// provide `length` writable bytes suitable for the configured capture format.
+    /// On success the mapping must stay live, stable and exclusively available to
+    /// the driver until this index is dequeued, the queue is successfully stopped
+    /// or released, or the last descriptor is closed. Returning from QBUF does
+    /// not end the loan.
+    pub unsafe fn queue(
+        &mut self,
+        index: u32,
+        pointer: *mut u8,
+        length: usize,
+    ) -> Result<(), Error> {
+        let length = u32::try_from(length).map_err(|_| Error::from_errno(libc::EINVAL))?;
+        if pointer.is_null() || length == 0 {
+            return Err(Error::from_errno(libc::EINVAL));
+        }
         let mut planes = [Plane {
             bytes_used: 0,
-            length: length as u32,
+            length,
             memory: PlaneMemory {
                 user_pointer: pointer as c_ulong,
             },
@@ -715,6 +733,23 @@ mod tests {
             .expect_err("QUERYCAP on /dev/null must fail");
         assert_eq!(error.errno(), Some(libc::ENOTTY), "{error:?}");
         assert!(!device.streaming);
+    }
+
+    #[test]
+    fn invalid_user_buffers_are_rejected_before_ioctl() {
+        let mut device = CaptureDevice::open("/dev/null").unwrap();
+        let mut byte = 0_u8;
+        for (pointer, length) in [(core::ptr::null_mut(), 1), (&mut byte as *mut u8, 0)] {
+            // SAFETY: neither pair can create a loan.
+            let error = unsafe { device.queue(0, pointer, length) }.unwrap_err();
+            assert_eq!(error.errno(), Some(libc::EINVAL));
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            // SAFETY: unrepresentable lengths must be rejected, never truncated.
+            let error = unsafe { device.queue(0, &mut byte, usize::MAX) }.unwrap_err();
+            assert_eq!(error.errno(), Some(libc::EINVAL));
+        }
     }
 
     #[test]

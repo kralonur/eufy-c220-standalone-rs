@@ -84,19 +84,29 @@ impl Error {
     /// The message for this failure, for diagnostics.
     pub fn message(self) -> &'static str {
         match self.cause {
-            // SAFETY: `strerror` returns null or a NUL-terminated string in libc's
-            // static storage, checked for null before `CStr::from_ptr`. It is not
-            // reentrant: for an unknown errno some libcs format into one shared
-            // buffer that a later call may overwrite, so the `'static` borrow is
-            // only reliable for known errnos. Acceptable for log lines only.
-            Cause::Errno(errno) => unsafe {
-                let text = libc::strerror(errno);
-                if text.is_null() {
-                    return "unknown error";
-                }
-                core::ffi::CStr::from_ptr(text)
-                    .to_str()
-                    .unwrap_or("unknown error")
+            // uClibc's strerror may reuse mutable storage. Keep diagnostics
+            // reentrant without adding a target-specific strerror_r ABI; both
+            // formatting implementations also print the exact errno.
+            Cause::Errno(errno) => match errno {
+                libc::EACCES => "Permission denied",
+                libc::EADDRINUSE => "Address already in use",
+                libc::EAGAIN => "Resource temporarily unavailable",
+                libc::EBADF => "Bad file descriptor",
+                libc::EBUSY => "Device or resource busy",
+                libc::ECONNRESET => "Connection reset by peer",
+                libc::EINTR => "Interrupted system call",
+                libc::EINVAL => "Invalid argument",
+                libc::EIO => "Input/output error",
+                libc::EMFILE => "Too many open files",
+                libc::ENODEV => "No such device",
+                libc::ENOENT => "No such file or directory",
+                libc::ENOMEM => "Cannot allocate memory",
+                libc::ENOSPC => "No space left on device",
+                libc::ENOTTY => "Inappropriate ioctl for device",
+                libc::EPERM => "Operation not permitted",
+                libc::EPIPE => "Broken pipe",
+                libc::ETIMEDOUT => "Connection timed out",
+                _ => "unknown error",
             },
             Cause::Vendor(_) => "vendor library error",
         }
@@ -136,6 +146,19 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+#[test]
+fn unknown_errno_messages_are_stable_and_codes_remain_visible() {
+    let error = Error::from_errno(-12345);
+    let message = error.message();
+    assert_eq!(
+        Error::from_errno(libc::EINVAL).message(),
+        "Invalid argument"
+    );
+    assert_eq!(Error::from_errno(-54321).message(), "unknown error");
+    assert_eq!(message, "unknown error");
+    assert_eq!(std::format!("{error}"), "unknown error (errno -12345)");
+}
 
 /// Longest diagnostic line kept as one write.
 ///

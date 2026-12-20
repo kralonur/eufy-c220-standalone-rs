@@ -2,6 +2,47 @@ use super::*;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
+#[test]
+fn terminal_writer_failure_wakes_session_and_rejects_reattachment() {
+    let (server, mut client, path) = crate::client::tests::connected_pair("writer-failed");
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let shutdown = Arc::new(Shutdown::new());
+    let sink = RecordSink::with_shutdown(Arc::clone(&shutdown)).unwrap();
+    sink.attach(&server).unwrap();
+    sink.shared.writer_failed();
+    assert!(shutdown.requested());
+    assert!(!sink.connected());
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(sink.attach(&server).unwrap_err().errno(), Some(libc::EPIPE));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn attachment_and_overflow_request_one_keyframe_per_gap() {
+    let (server, _client, path) = crate::client::tests::connected_pair("queue-idr");
+    let sink = RecordSink::new().unwrap();
+    sink.attach(&server).unwrap();
+    assert!(sink.take_keyframe_request());
+    assert!(!sink.take_keyframe_request());
+    // A writer waiting on this lock can take at most one record in flight.
+    let connection = sink.shared.connection.lock().unwrap();
+    for index in 0..VIDEO_RECORDS + 2 {
+        sink.send(RecordKind::VIDEO, 2, index == 0, 0, &[1])
+            .unwrap();
+    }
+    assert!(sink.take_keyframe_request());
+    sink.send(RecordKind::VIDEO, 2, false, 0, &[2]).unwrap();
+    assert!(!sink.take_keyframe_request());
+    assert!(sink.shared.queue.lock().unwrap().video.is_empty());
+    drop(connection);
+    sink.detach().unwrap();
+    sink.attach(&server).unwrap();
+    assert!(sink.take_keyframe_request());
+    std::fs::remove_file(path).unwrap();
+}
+
 // A blocked socket must not block vendor capture, exceed the byte budget, or
 // survive its IPC deadline while retaining a frame allocation.
 #[test]

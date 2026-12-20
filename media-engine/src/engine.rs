@@ -37,7 +37,7 @@ impl Engine {
             .map_err(|_| Error::from_errno(libc::EINVAL))?;
         let shutdown = Arc::new(Shutdown::new());
         shutdown.register_listener(listener.raw_fd());
-        let sink = Arc::new(RecordSink::new()?);
+        let sink = Arc::new(RecordSink::with_shutdown(Arc::clone(&shutdown))?);
         media_log!("media_socket_ready={}", config.socket_path);
         Ok(Self {
             shutdown,
@@ -97,7 +97,10 @@ impl Engine {
         // Producers write through the sink, so the session tells it which socket
         // is current before anything is sent on it.
         if let Err(error) = self.sink.attach(client) {
+            client.shutdown();
+            self.shutdown.clear_client();
             media_log!("media_client_attach_error={error}");
+            return;
         }
         // Best effort, like the reference engine: a read that never times out is
         // still woken when the daemon closes the socket or a stop is requested.
@@ -199,6 +202,36 @@ impl Engine {
         // long as `self`; `unlink` only reads it, and its failure is harmless.
         unsafe { libc::unlink(self.socket_path.as_ptr()) };
     }
+}
+
+#[test]
+fn failed_attachment_closes_client_before_greeting_or_commands() {
+    use std::io::Read;
+    struct NoSession;
+    impl Backend for NoSession {
+        fn command(&mut self, _: commands::Command<'_>, _: &RecordSink) -> Result<(), Error> {
+            panic!("command without a writer")
+        }
+        fn night_mode(&self) -> (bool, bool) {
+            panic!("greeting without a writer")
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let config = EngineConfig {
+        socket_path: alloc::format!("/tmp/c220-attach-failure-{}.sock", std::process::id()),
+        ..EngineConfig::default()
+    };
+    let engine = Engine::bind(&config).unwrap();
+    let mut peer = std::os::unix::net::UnixStream::connect(&config.socket_path).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let client = engine.listener.accept().unwrap();
+    // Shutdown races the interval between accept and registration, so it
+    // cannot itself close this client; the failed attachment must do it.
+    engine.shutdown.request();
+    engine.serve_client(&client, &mut NoSession);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert!(!engine.sink.connected());
 }
 
 impl Drop for Engine {

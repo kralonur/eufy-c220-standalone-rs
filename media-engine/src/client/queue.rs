@@ -4,6 +4,7 @@ use crate::platform::{
     Error,
     event::Event,
     net::{self, UnixStream},
+    signal::Shutdown,
     sync::Mutex,
     thread::{self, Thread},
 };
@@ -35,16 +36,21 @@ struct Queue {
     bytes: usize,
     generation: u64,
     waiting_for_keyframe: bool,
+    request_keyframe: bool,
 }
 impl Queue {
     fn discard_video(&mut self) {
         for record in self.video.drain(..) {
             self.bytes -= record.bytes();
         }
-        self.waiting_for_keyframe = true;
+        if !self.waiting_for_keyframe {
+            self.request_keyframe = true;
+            self.waiting_for_keyframe = true;
+        }
     }
     fn clear(&mut self) {
         self.discard_video();
+        self.request_keyframe = false;
         for record in self.other.drain(..) {
             self.bytes -= record.bytes();
         }
@@ -57,6 +63,27 @@ struct Shared {
     connected: AtomicBool,
     closed: AtomicBool,
     wake: Event,
+    shutdown: Arc<Shutdown>,
+}
+
+impl Shared {
+    // Called only after write_loop returns an internal error. Unlike a socket
+    // write error, no future session can recover without restarting the engine.
+    fn writer_failed(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.shutdown.request();
+        if let Ok(mut connection) = self.connection.lock()
+            && let Some(stream) = connection.take()
+        {
+            stream.shutdown();
+        }
+        self.connected.store(false, Ordering::Release);
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.clear();
+            // An interrupted iteration has already dropped its in-flight record.
+            queue.bytes = 0;
+        }
+    }
 }
 
 /// Producers enqueue complete records; dropping AV data on overload is nonfatal.
@@ -68,13 +95,18 @@ pub struct RecordSink {
 }
 impl RecordSink {
     pub fn new() -> Result<Self, Error> {
+        Self::with_shutdown(Arc::new(Shutdown::new()))
+    }
+    pub(crate) fn with_shutdown(shutdown: Arc<Shutdown>) -> Result<Self, Error> {
         let shared = Arc::new(Shared {
+            shutdown,
             queue: Mutex::new(Queue {
                 video: VecDeque::with_capacity(VIDEO_RECORDS),
                 other: VecDeque::with_capacity(OTHER_RECORDS),
                 bytes: 0,
                 generation: 0,
                 waiting_for_keyframe: true,
+                request_keyframe: false,
             })?,
             connection: Mutex::new(None)?,
             connected: AtomicBool::new(false),
@@ -84,18 +116,34 @@ impl RecordSink {
         let writer_shared = Arc::clone(&shared);
         let writer = thread::spawn("media-writer", move || {
             if let Err(error) = write_loop(&writer_shared) {
+                writer_shared.writer_failed();
                 crate::platform::media_log!("media_writer_error={error}");
             }
         })?;
         Ok(Self { shared, writer })
     }
     pub fn connected(&self) -> bool {
-        self.shared.connected.load(Ordering::Acquire)
+        !self.shared.closed.load(Ordering::Acquire) && self.shared.connected.load(Ordering::Acquire)
+    }
+    #[cfg(any(test, all(target_arch = "arm", feature = "hardware")))]
+    pub(crate) fn take_keyframe_request(&self) -> bool {
+        self.connected()
+            && self
+                .shared
+                .queue
+                .lock()
+                .is_ok_and(|mut queue| core::mem::take(&mut queue.request_keyframe))
     }
     pub fn attach(&self, stream: &UnixStream) -> Result<(), Error> {
         let mut connection = self.shared.connection.lock()?;
-        self.shared.queue.lock()?.clear();
-        *connection = Some(stream.try_clone()?);
+        if self.shared.closed.load(Ordering::Acquire) || self.shared.shutdown.requested() {
+            return Err(Error::from_errno(libc::EPIPE));
+        }
+        let stream = stream.try_clone()?;
+        let mut queue = self.shared.queue.lock()?;
+        queue.clear();
+        queue.request_keyframe = true;
+        *connection = Some(stream);
         self.shared.connected.store(true, Ordering::Release);
         Ok(())
     }
@@ -132,6 +180,7 @@ impl RecordSink {
                 return Ok(());
             }
             queue.waiting_for_keyframe = false;
+            queue.request_keyframe = false;
         } else {
             // Retain the latest state independently of an audio backlog.
             if kind == RecordKind::NIGHT_MODE

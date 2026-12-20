@@ -443,6 +443,9 @@ fn capture_loop(prepared: &mut VideoPrepared, fps: u32, sink: &RecordSink, shutd
         };
 
         let channel = &mut prepared.channel;
+        if sink.take_keyframe_request() && channel.request_keyframe().is_err() {
+            stats.stream_errors += 1;
+        }
 
         // SAFETY: `info` names `input`'s live block, its plane addresses are the
         // two NV12 planes inside that `FRAME_SIZE` mapping, and `input` is only

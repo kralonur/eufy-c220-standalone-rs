@@ -179,8 +179,10 @@ struct NightHardware {
 impl NightHardware {
     /// Take the three pins and leave the filter where the camera started.
     fn open() -> Result<Self, Error> {
-        let mut ircut_a = OutputPin::open(IRCUT_PIN_A)?;
-        let mut ircut_b = OutputPin::open(IRCUT_PIN_B)?;
+        // Opening drives low: try both even if the first pin is unavailable.
+        let a = OutputPin::open(IRCUT_PIN_A);
+        let b = OutputPin::open(IRCUT_PIN_B);
+        let (mut ircut_a, mut ircut_b) = (a?, b?);
         let mut ir_led = OutputPin::open(IR_LED_PIN)?;
         // Day: the filter is in place, illumination off - the reference engine's
         // starting state.
@@ -208,21 +210,16 @@ impl NightHardware {
 
 /// Drive the IR-cut filter to one end and release the coil.
 fn pulse(ircut_a: &mut OutputPin, ircut_b: &mut OutputPin, night: bool) -> Result<(), Error> {
-    if night {
-        // Night: the filter is pulled out of the light path by the other coil.
-        ircut_b.set(false)?;
-        ircut_a.set(true)?;
-        sleep_us(IRCUT_PULSE_US);
-        ircut_a.set(false)?;
-        ircut_b.set(false)?;
+    let (active, inactive) = if night {
+        (ircut_a, ircut_b)
     } else {
-        ircut_a.set(false)?;
-        ircut_b.set(true)?;
-        sleep_us(IRCUT_PULSE_US);
-        ircut_a.set(false)?;
-        ircut_b.set(false)?;
-    }
-    Ok(())
+        (ircut_b, ircut_a)
+    };
+    crate::gpio::pulse_coil(
+        |high| active.set(high),
+        |high| inactive.set(high),
+        || sleep_us(IRCUT_PULSE_US),
+    )
 }
 
 /// The night monitor thread and the hardware it drives.
@@ -250,6 +247,18 @@ impl NightMonitor {
                 sleep_us(MONITOR_PERIOD_US);
                 if shutdown.requested() {
                     break;
+                }
+
+                // If all immediate release attempts failed, keep trying once
+                // per tick even if the command has since been withdrawn. Do not
+                // energize again on a recovery tick.
+                if hardware.ircut_a.is_high() || hardware.ircut_b.is_high() {
+                    let a = hardware.ircut_a.set(false);
+                    let b = hardware.ircut_b.set(false);
+                    if let Err(error) = a.and(b) {
+                        media_log!("media_ircut_release_error={error}");
+                    }
+                    continue;
                 }
 
                 let commanded = match state.lock() {

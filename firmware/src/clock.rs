@@ -1,10 +1,8 @@
 //! Best-effort SNTP clock sync for a board that has no RTC.
 //!
 //! The camera boots with a clock restored from NVRAM, which is plausible by
-//! construction and can be arbitrarily stale after a power cut. Digest nonces
-//! and TLS do not care - both use this board's clock consistently, and clients
-//! validate the certificate against their own - but every log line carries the
-//! timestamp, so a stale clock makes the logs lie.
+//! construction and can be arbitrarily stale after a power cut. An outdated
+//! clock affects logs and can prevent validation of a broker's TLS certificate.
 //!
 //! Only LAN servers are used: the operator's explicit choice and the default
 //! gateway. A camera with a working route has something on the network that can
@@ -25,9 +23,10 @@ const CLIENT_REQUEST: [u8; 48] = {
 };
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
-/// Long enough for a slow DHCP/Wi-Fi bring-up, short enough that a
-/// misconfigured network is reported instead of being retried forever.
-const MAX_ATTEMPTS: u32 = 30;
+/// Keep trying after slow DHCP or a prolonged outage, but avoid polling a
+/// misconfigured network every ten seconds for the lifetime of the camera.
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+const FAST_ATTEMPTS: u32 = 30;
 /// Anything before this is a board that has never learned the date.
 const PLAUSIBLE_EPOCH: u64 = 1_577_836_800; // 2020-01-01
 /// End of the deployment window. Without an RTC, era selection must be bounded:
@@ -37,9 +36,12 @@ const PLAUSIBLE_END: u64 = 3_155_760_000; // 2070-01-01
 /// script restores the last known time, and that value can be hours stale while
 /// looking perfectly plausible, so a set clock is not necessarily a right one.
 const ADOPT_THRESHOLD_SECS: u64 = 30;
-/// Attempts when the clock already looks set: enough to survive a slow Wi-Fi
-/// bring-up without querying the LAN for five minutes over a few seconds.
-const MAX_ATTEMPTS_WHEN_SET: u32 = 5;
+const FAST_ATTEMPTS_WHEN_SET: u32 = 5;
+
+fn retry_interval(attempt: u32, fast_attempts: u32) -> Duration {
+    let shift = attempt.saturating_sub(fast_attempts).min(5);
+    (RETRY_INTERVAL * (1 << shift)).min(MAX_RETRY_INTERVAL)
+}
 
 const LAST_KNOWN_TIME_FILE: &str = "/home/nvram/system/.last_known_time";
 /// Staging copy for the atomic rename. It must live on the *same* filesystem as
@@ -214,15 +216,16 @@ fn persist_last_known_time() {
 /// the first attempts are running.
 pub async fn sync_until_set(explicit: Option<String>) {
     let unset = current_seconds().is_none_or(|seconds| seconds < PLAUSIBLE_EPOCH);
-    let attempts = if unset {
-        MAX_ATTEMPTS
+    let fast_attempts = if unset {
+        FAST_ATTEMPTS
     } else {
-        MAX_ATTEMPTS_WHEN_SET
+        FAST_ATTEMPTS_WHEN_SET
     };
     let mut announced = false;
-    let mut servers: Vec<String> = Vec::new();
-    for attempt in 1..=attempts {
-        servers = candidates(explicit.as_deref());
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let servers = candidates(explicit.as_deref());
         if !servers.is_empty() && !announced {
             tracing::info!(?servers, unset, "asking LAN time servers for the time");
             announced = true;
@@ -244,7 +247,10 @@ pub async fn sync_until_set(explicit: Option<String>) {
             } else if set_system_time(when) {
                 tracing::info!(server = %server, "system clock set from NTP");
             } else {
-                tracing::warn!(server = %server, "could not set the system clock");
+                if attempt == 1 {
+                    tracing::warn!(server = %server, "could not set the system clock; retrying");
+                }
+                break;
             }
             // Persist even when the clock was already close: the stored value is
             // what the next boot restores, and it is rate-limited anyway. Then
@@ -256,26 +262,25 @@ pub async fn sync_until_set(explicit: Option<String>) {
                 persist_last_known_time();
             }
         }
-        if attempt < attempts {
-            tokio::time::sleep(RETRY_INTERVAL).await;
+        if attempt == fast_attempts {
+            tracing::warn!(?servers, "clock not synchronized; continuing with backoff");
         }
-    }
-    if unset {
-        tracing::warn!(
-            ?servers,
-            "could not set the system clock; log timestamps will be wrong until a LAN time server answers"
-        );
-    } else {
-        tracing::warn!(
-            ?servers,
-            "no LAN time server answered; keeping the restored clock, which may be stale"
-        );
+        tokio::time::sleep(retry_interval(attempt, fast_attempts)).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_outlives_startup_without_polling_too_often() {
+        for fast in [FAST_ATTEMPTS, FAST_ATTEMPTS_WHEN_SET] {
+            assert_eq!(retry_interval(1, fast), RETRY_INTERVAL);
+            assert_eq!(retry_interval(fast + 1, fast), RETRY_INTERVAL * 2);
+            assert_eq!(retry_interval(u32::MAX, fast), MAX_RETRY_INTERVAL);
+        }
+    }
 
     #[test]
     fn a_stale_clock_is_adopted_and_a_close_one_is_not() {

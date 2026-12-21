@@ -120,6 +120,8 @@ const DEFAULT_VOLUME: u32 = 100;
 #[derive(Clone, Default)]
 pub struct MediaEngineSlot {
     handle: Arc<Mutex<Option<MediaEngineHandle>>>,
+    video_ready: Arc<AtomicBool>,
+    restarts: Arc<AtomicU32>,
     /// What the companion last reported the IR hardware to be doing: 0 until it
     /// has reported at all, 1 for day (IR off), 2 for night (IR on). The
     /// commanded mode cannot answer this, because in automatic mode the command
@@ -128,6 +130,14 @@ pub struct MediaEngineSlot {
 }
 
 impl MediaEngineSlot {
+    pub(crate) fn video_ready(&self) {
+        self.video_ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn note_restart(&self) {
+        self.restarts.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record the companion's own day/night report.
     pub fn set_night_vision(&self, night: bool) {
         self.night_vision
@@ -159,6 +169,8 @@ impl MediaEngineSlot {
             .handle
             .lock()
             .map_err(|_| io::Error::other("media engine slot lock poisoned"))?;
+        self.video_ready.store(false, Ordering::Release);
+        self.night_vision.store(0, Ordering::Release);
         *current = None;
         Ok(())
     }
@@ -295,13 +307,13 @@ impl ControlServer {
                 };
                 let result = match frame {
                     SpeakerFrame::Pcm { data, timestamp_us } => {
-                        send_command(&writer_inner, true, move |handle| {
+                        send_command(&writer_inner, true, move |handle, _| {
                             handle.send_speaker_pcm(&data, timestamp_us)
                         })
                         .await
                     }
                     SpeakerFrame::Aac { data, timestamp_us } => {
-                        send_command(&writer_inner, true, move |handle| {
+                        send_command(&writer_inner, true, move |handle, _| {
                             handle.send_speaker_aac(&data, timestamp_us)
                         })
                         .await
@@ -336,7 +348,7 @@ impl ControlServer {
 }
 
 pub(crate) struct ControlInner {
-    media: MediaEngineSlot,
+    pub(crate) media: MediaEngineSlot,
     ptz: Option<Arc<PtzController>>,
     auth: Option<Arc<DigestAuth>>,
     onvif: Option<Arc<OnvifService>>,
@@ -367,6 +379,19 @@ pub(crate) struct ControlInner {
 }
 
 impl ControlInner {
+    /// A replacement companion starts with its own speaker and IR defaults.
+    pub(crate) fn reset_media(&self) -> io::Result<()> {
+        let _lock = self
+            .command_lock
+            .lock()
+            .map_err(|_| io::Error::other("control command lock poisoned"))?;
+        self.media.clear()?;
+        self.active.store(false, Ordering::Release);
+        self.night_mode.store(0, Ordering::Release);
+        self.volume.store(DEFAULT_VOLUME, Ordering::Release);
+        Ok(())
+    }
+
     pub(crate) fn shutdown(&self) -> Shutdown {
         self.shutdown.clone()
     }
@@ -647,27 +672,33 @@ async fn reboot() -> Vec<u8> {
 }
 
 pub(crate) async fn talkback_start(inner: &Arc<ControlInner>) -> Vec<u8> {
-    inner.active.store(false, Ordering::Release);
-    inner.next_timestamp_us.store(0, Ordering::Release);
-    match send_command(inner, false, |handle| handle.clear_speaker()).await {
-        Ok(()) => {
-            inner.active.store(true, Ordering::Release);
-            json_response(200, "OK", r#"{"status":"ok","talking":true}"#)
-        }
+    match send_command(inner, false, |handle, inner| {
+        handle.clear_speaker()?;
+        inner.next_timestamp_us.store(0, Ordering::Release);
+        inner.active.store(true, Ordering::Release);
+        Ok(())
+    })
+    .await
+    {
+        Ok(()) => json_response(200, "OK", r#"{"status":"ok","talking":true}"#),
         Err(error) => command_error_response(error),
     }
 }
 
 pub(crate) async fn talkback_stop(inner: &Arc<ControlInner>) -> Vec<u8> {
-    inner.active.store(false, Ordering::Release);
-    match send_command(inner, false, |handle| handle.clear_speaker()).await {
+    match send_command(inner, false, |handle, inner| {
+        inner.active.store(false, Ordering::Release);
+        handle.clear_speaker()
+    })
+    .await
+    {
         Ok(()) => json_response(200, "OK", r#"{"status":"ok","talking":false}"#),
         Err(error) => command_error_response(error),
     }
 }
 
 async fn talkback_clear(inner: &Arc<ControlInner>) -> Vec<u8> {
-    match send_command(inner, false, |handle| handle.clear_speaker()).await {
+    match send_command(inner, false, |handle, _| handle.clear_speaker()).await {
         Ok(()) => json_response(200, "OK", r#"{"status":"ok"}"#),
         Err(error) => command_error_response(error),
     }
@@ -713,19 +744,18 @@ async fn talkback_volume(inner: &Arc<ControlInner>, body: &[u8]) -> Vec<u8> {
         Ok(volume) => volume,
         Err(error) => return error_response(400, &error),
     };
-    match send_command(inner, false, move |handle| {
-        handle.set_speaker_volume(volume)
+    match send_command(inner, false, move |handle, inner| {
+        handle.set_speaker_volume(volume)?;
+        inner.volume.store(volume, Ordering::Release);
+        Ok(())
     })
     .await
     {
-        Ok(()) => {
-            inner.volume.store(volume, Ordering::Release);
-            json_response(
-                200,
-                "OK",
-                &format!(r#"{{"status":"ok","volume":{volume},"max_volume":100}}"#),
-            )
-        }
+        Ok(()) => json_response(
+            200,
+            "OK",
+            &format!(r#"{{"status":"ok","volume":{volume},"max_volume":100}}"#),
+        ),
         Err(error) => command_error_response(error),
     }
 }
@@ -738,11 +768,14 @@ pub(crate) async fn night_mode(inner: &Arc<ControlInner>, body: &[u8]) -> Vec<u8
         Ok(_) => return error_response(400, "night mode must be 0, 1, or 2"),
         Err(error) => return error_response(400, &error),
     };
-    match send_command(inner, false, move |handle| handle.set_night_mode(mode)).await {
-        Ok(()) => {
-            inner.night_mode.store(mode, Ordering::Release);
-            json_response(200, "OK", &format!(r#"{{"status":"ok","mode":{mode}}}"#))
-        }
+    match send_command(inner, false, move |handle, inner| {
+        handle.set_night_mode(mode)?;
+        inner.night_mode.store(mode, Ordering::Release);
+        Ok(())
+    })
+    .await
+    {
+        Ok(()) => json_response(200, "OK", &format!(r#"{{"status":"ok","mode":{mode}}}"#)),
         Err(error) => command_error_response(error),
     }
 }
@@ -931,7 +964,7 @@ async fn send_command<F>(
     operation: F,
 ) -> Result<(), CommandFailure>
 where
-    F: FnOnce(&MediaEngineHandle) -> io::Result<()> + Send + 'static,
+    F: FnOnce(&MediaEngineHandle, &ControlInner) -> io::Result<()> + Send + 'static,
 {
     let handle = inner
         .media
@@ -948,10 +981,23 @@ where
                 "control service stopped".to_string(),
             ));
         }
+        // Keep the command and its reported state change on the same side
+        // of reset_media, even when a blocking worker was queued at restart.
+        if !command_inner
+            .media
+            .current()
+            .ok()
+            .flatten()
+            .is_some_and(|h| h.same_connection(&handle))
+        {
+            return Err(CommandFailure::Unavailable(
+                "media engine disconnected".to_string(),
+            ));
+        }
         if require_active && !command_inner.active.load(Ordering::Acquire) {
             return Err(CommandFailure::Inactive);
         }
-        operation(&handle).map_err(|error| match error.kind() {
+        operation(&handle, &command_inner).map_err(|error| match error.kind() {
             io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
                 CommandFailure::Rejected(error.to_string())
             }
@@ -1298,6 +1344,33 @@ mod tests {
             .expect("health response should read");
         let response = String::from_utf8(response).expect("health response should be UTF-8");
         assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"));
+    }
+
+    #[tokio::test]
+    async fn health_requires_a_picture_from_the_current_companion() {
+        let (_peer, daemon) = UnixStream::pair().unwrap();
+        let slot = MediaEngineSlot::default();
+        let server = ControlServer::start(
+            ControlServerConfig::new("127.0.0.1:0".parse().unwrap()),
+            slot.clone(),
+            None,
+        )
+        .unwrap();
+        let inner = server.inner();
+        slot.set(MediaEngineHandle::from_socket_for_test(daemon))
+            .unwrap();
+        assert!(health_response(&inner).starts_with(b"HTTP/1.1 503"));
+        slot.video_ready();
+        assert!(health_response(&inner).starts_with(b"HTTP/1.1 200"));
+        slot.set_night_vision(true);
+        inner.reset_media().unwrap();
+        slot.note_restart();
+        assert_eq!(slot.night_vision(), None);
+        assert!(health_response(&inner).starts_with(b"HTTP/1.1 503"));
+        let status = String::from_utf8(status_response(&inner).await).unwrap();
+        assert!(status.contains(r#""restarts":1"#));
+        assert!(status.contains(r#""speaker":{"active":false,"ready":false"#));
+        assert!(status.contains(r#""ptz":{"available":false"#));
     }
 
     #[tokio::test]

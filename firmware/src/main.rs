@@ -2,8 +2,7 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use control::{ControlServer, ControlServerConfig, MediaEngineSlot};
 use digest::Lockout;
@@ -310,7 +309,7 @@ async fn run_firmware() -> Result<(), Box<dyn Error + Send + Sync>> {
             rtsps_port,
         )));
     }
-    let control = ControlServer::start(control_config, media_slot.clone(), ptz.clone())?;
+    let control = ControlServer::start(control_config, media_slot, ptz.clone())?;
     if ptz.is_some() {
         tracing::info!("starting PTZ homing sweep");
         let _ = control::ptz_center(&control.inner()).await;
@@ -333,25 +332,15 @@ async fn run_firmware() -> Result<(), Box<dyn Error + Send + Sync>> {
         "HTTP control service listening"
     );
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let media_stop = Arc::clone(&stop);
     let media_stop_handle = MediaEngineStopHandle::default();
-    let media_stop_handle_for_task = media_stop_handle.clone();
-    let media_rtsp = rtsp.clone();
-    let media_slot_for_task = media_slot.clone();
+    let media_stop = media_stop_handle.clone();
+    let media_control = control.inner();
     let mut media_task = tokio::task::spawn_blocking(move || {
-        let media_config = MediaEngineConfig {
+        let config = MediaEngineConfig {
             audio_enabled,
             ..MediaEngineConfig::default()
         };
-        run_media_loop(
-            media_rtsp,
-            media_config,
-            media_stop,
-            media_slot_for_task,
-            media_stop_handle_for_task,
-            audio_enabled,
-        )
+        supervise_media(&rtsp, &config, &media_control, &media_stop)
     });
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -360,13 +349,11 @@ async fn run_firmware() -> Result<(), Box<dyn Error + Send + Sync>> {
         result = &mut media_task => result,
         _ = terminate.recv() => {
             tracing::info!("received SIGTERM; stopping camera firmware");
-            stop.store(true, Ordering::Release);
             media_stop_handle.request_shutdown();
             media_task.await
         }
         _ = interrupt.recv() => {
             tracing::info!("received SIGINT; stopping camera firmware");
-            stop.store(true, Ordering::Release);
             media_stop_handle.request_shutdown();
             media_task.await
         }
@@ -461,36 +448,85 @@ fn addresses_now() -> Vec<String> {
         .collect()
 }
 
-fn run_media_loop(
-    rtsp: RtspServer,
-    config: MediaEngineConfig,
-    stop: Arc<AtomicBool>,
-    media_slot: MediaEngineSlot,
-    stop_handle: MediaEngineStopHandle,
-    audio_enabled: bool,
+#[cfg(test)]
+mod supervisor_tests;
+
+/// A media outage must not take down HTTPS, MQTT or repeat a homing sweep.
+/// Reset backoff only after a minute of video, not merely a successful spawn.
+fn supervise_media(
+    rtsp: &RtspServer,
+    config: &MediaEngineConfig,
+    control: &control::ControlInner,
+    stop: &MediaEngineStopHandle,
 ) -> std::io::Result<()> {
-    let mut engine = MediaEngine::start(config, stop_handle)?;
-    let command_handle = engine.command_handle();
-    media_slot.set(command_handle.clone())?;
-    if let Err(error) = rtsp.set_talkback_sink(Arc::new(command_handle)) {
-        let _ = media_slot.clear();
-        return Err(error);
+    let mut delay = Duration::from_secs(1);
+    while !stop.stopped() {
+        let mut first_frame = None;
+        let result = run_media_loop(rtsp, config, control, stop, &mut first_frame);
+        rtsp.reset_source()?;
+        if stop.stopped() {
+            // A failed reap also latches the stop flag: never start two owners.
+            return result;
+        }
+        if first_frame.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+            delay = Duration::from_secs(1);
+        }
+        let error = result
+            .err()
+            .unwrap_or_else(|| std::io::ErrorKind::UnexpectedEof.into());
+        tracing::warn!(%error, ?delay, "media unavailable; restarting companion");
+        let until = Instant::now() + delay;
+        while !stop.stopped() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !stop.stopped() {
+            control.media.note_restart();
+        }
+        delay = (delay * 2).min(Duration::from_secs(60));
     }
+    Ok(())
+}
+
+fn run_media_loop(
+    rtsp: &RtspServer,
+    config: &MediaEngineConfig,
+    control: &control::ControlInner,
+    stop: &MediaEngineStopHandle,
+    first_frame: &mut Option<Instant>,
+) -> std::io::Result<()> {
+    let mut engine = match MediaEngine::start(config.clone(), stop.clone()) {
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted && stop.stopped() => {
+            return Ok(());
+        }
+        result => result?,
+    };
+    let command_handle = engine.command_handle();
+    let media_slot = &control.media;
     let result = (|| -> std::io::Result<()> {
-        while !stop.load(Ordering::Acquire) {
+        media_slot.set(command_handle.clone())?;
+        rtsp.set_talkback_sink(Arc::new(command_handle))?;
+        while !stop.stopped() {
             match engine.read_record()? {
-                // A record the RTSP side rejects is the engine's content, not a
-                // broken connection: one odd record is dropped, and only a
-                // failure to read ends this loop and restarts the services.
-                Some(record) if record.kind.is_video() => match rtsp.push_video_record(record) {
-                    Ok(()) => engine.video_accepted(),
-                    Err(error) => tracing::warn!(%error, "dropping a video record"),
-                },
+                Some(record) if record.kind.is_video() => {
+                    match rtsp.push_video_record_checked(record) {
+                        Ok(true) => {
+                            engine.video_accepted();
+                            if first_frame.is_none() {
+                                *first_frame = Some(Instant::now());
+                                media_slot.video_ready();
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => tracing::warn!(%error, "dropping a video record"),
+                    }
+                }
                 Some(record) if record.kind == RecordKind::AudioCapture => {
                     // The native companion currently captures audio regardless
                     // of the RTSP advertisement; discard it when microphone
                     // streaming is not opted in instead of stopping the loop.
-                    if audio_enabled && let Err(error) = rtsp.push_audio_record(record) {
+                    if config.audio_enabled
+                        && let Err(error) = rtsp.push_audio_record(record)
+                    {
                         tracing::warn!(%error, "dropping an audio record");
                     }
                 }
@@ -509,11 +545,8 @@ fn run_media_loop(
         }
         Ok(())
     })();
-    let talkback_clear_result = rtsp.clear_talkback_sink();
-    let clear_result = media_slot.clear();
-    let shutdown_result = engine.shutdown();
-    result?;
-    talkback_clear_result?;
-    clear_result?;
-    shutdown_result
+    control.reset_media()?;
+    rtsp.clear_talkback_sink()?;
+    engine.shutdown()?;
+    if stop.stopped() { Ok(()) } else { result }
 }

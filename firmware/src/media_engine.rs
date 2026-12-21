@@ -12,7 +12,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,6 +49,12 @@ const FIRST_VIDEO_TIMEOUT: Duration = Duration::from_secs(60);
 const RECORD_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const RECORD_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Bound the whole command, including short writes to a wedged companion.
+#[cfg(not(test))]
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Grace period for the companion to deinitialize Rockchip media resources.
 ///
@@ -117,13 +123,13 @@ impl Default for MediaEngineConfig {
 /// task.
 #[derive(Clone, Default)]
 pub struct MediaEngineStopHandle {
-    child_pid: Arc<AtomicU32>,
+    stopped: Arc<AtomicBool>,
     socket: Arc<Mutex<Option<UnixStream>>>,
 }
 
 impl MediaEngineStopHandle {
-    fn set_child(&self, child: &Child) {
-        self.child_pid.store(child.id(), Ordering::Release);
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     fn set_socket(&self, socket: &UnixStream) -> io::Result<()> {
@@ -136,23 +142,34 @@ impl MediaEngineStopHandle {
         Ok(())
     }
 
+    fn reap(&self, child: &mut Child) -> io::Result<()> {
+        // Never launch another hardware owner if reaping was not confirmed.
+        match terminate_child(child) {
+            Ok(status) => {
+                tracing::info!(%status, "media engine exited");
+                Ok(())
+            }
+            Err(error) => {
+                self.request_shutdown();
+                Err(error)
+            }
+        }
+    }
+
     fn clear(&self) {
-        self.child_pid.store(0, Ordering::Release);
         if let Ok(mut socket) = self.socket.lock() {
             *socket = None;
         }
     }
 
-    /// Wake a blocked media read and ask the companion to terminate.
+    /// Wake a blocked read. Only the child owner signals it, so PID reuse
+    /// after a concurrent wait cannot signal an unrelated process.
     pub fn request_shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
         if let Ok(socket) = self.socket.lock()
             && let Some(socket) = socket.as_ref()
         {
             let _ = socket.shutdown(Shutdown::Both);
-        }
-        let child_pid = self.child_pid.load(Ordering::Acquire);
-        if child_pid != 0 {
-            let _ = send_signal(child_pid, SIGTERM);
         }
     }
 }
@@ -164,7 +181,7 @@ impl MediaEngineStopHandle {
 /// engine writes video/audio records to the daemon and the daemon writes
 /// speaker/night-mode commands back over the same Unix stream.
 pub struct MediaEngine {
-    child: Child,
+    child: Option<Child>,
     reader: VideoReader,
     commands: MediaEngineHandle,
     stop_handle: MediaEngineStopHandle,
@@ -220,42 +237,22 @@ impl MediaEngine {
         stop_handle: MediaEngineStopHandle,
     ) -> io::Result<Self> {
         let mut child = launch(&config)?;
-        stop_handle.set_child(&child);
-        let socket = match connect_until_ready(&config.socket_path, &mut child) {
-            Ok(socket) => socket,
-            Err(error) => {
-                let error_kind = error.kind();
-                let message = format!("media engine failed to become ready: {error}");
-                let cleanup_result = terminate_child(&mut child);
-                stop_handle.clear();
-                if let Err(cleanup_error) = cleanup_result {
-                    return Err(io::Error::new(
-                        error_kind,
-                        format!("{message}; failed to terminate child: {cleanup_error}"),
-                    ));
-                }
-                return Err(io::Error::new(error_kind, message));
-            }
+        let mut connect = || -> io::Result<_> {
+            let socket = connect_until_ready(&config.socket_path, &mut child, &stop_handle)?;
+            let command_socket = socket.try_clone()?;
+            stop_handle.set_socket(&socket)?;
+            Ok((socket, command_socket))
         };
-
-        let command_socket = match socket.try_clone() {
-            Ok(command_socket) => command_socket,
+        let (socket, command_socket) = match connect() {
+            Ok(pair) => pair,
             Err(error) => {
-                let _ = socket.shutdown(Shutdown::Both);
-                let _ = terminate_child(&mut child);
-                stop_handle.clear();
+                stop_handle.reap(&mut child)?;
                 return Err(error);
             }
         };
-        if let Err(error) = stop_handle.set_socket(&socket) {
-            let _ = socket.shutdown(Shutdown::Both);
-            let _ = terminate_child(&mut child);
-            stop_handle.clear();
-            return Err(error);
-        }
 
         Ok(Self {
-            child,
+            child: Some(child),
             reader: VideoReader {
                 socket,
                 deadline: Instant::now() + FIRST_VIDEO_TIMEOUT,
@@ -296,16 +293,12 @@ impl MediaEngine {
 
     /// Stop the companion and reap it before returning.
     pub fn shutdown(&mut self) -> io::Result<()> {
-        let socket_result = self.reader.socket.shutdown(Shutdown::Both);
-        let child_result = terminate_child(&mut self.child);
-
-        let result = match (socket_result, child_result) {
-            (_, Err(error)) => Err(error),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
         };
+        let _ = self.reader.socket.shutdown(Shutdown::Both);
         self.stop_handle.clear();
-        result
+        self.stop_handle.reap(&mut child)
     }
 }
 
@@ -316,6 +309,10 @@ impl Drop for MediaEngine {
 }
 
 impl MediaEngineHandle {
+    pub(crate) fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.socket, &other.socket)
+    }
+
     #[cfg(test)]
     pub(crate) fn from_socket_for_test(socket: UnixStream) -> Self {
         Self {
@@ -330,7 +327,19 @@ impl MediaEngineHandle {
             .socket
             .lock()
             .map_err(|_| io::Error::other("media command socket lock poisoned"))?;
-        write_record(record, &mut *socket)
+        let mut writer = CommandWriter {
+            socket: &mut socket,
+            deadline: Instant::now() + COMMAND_TIMEOUT,
+        };
+        let result = write_record(record, &mut writer);
+        if let Err(error) = &result
+            && error.kind() != io::ErrorKind::InvalidInput
+        {
+            // A partial record would desynchronize every subsequent command.
+            // Tear down both directions to wake the supervisor as well.
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        result
     }
 
     /// Request the camera speaker to discard queued playback.
@@ -433,6 +442,30 @@ impl MediaEngineHandle {
     }
 }
 
+struct CommandWriter<'a> {
+    socket: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl io::Write for CommandWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[io::IoSlice::new(data)])
+    }
+
+    fn write_vectored(&mut self, data: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.socket.set_write_timeout(Some(remaining))?;
+        self.socket.write_vectored(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl crate::rtsp::TalkbackSink for MediaEngineHandle {
     fn start_talkback(&self) -> io::Result<()> {
         self.clear_speaker()
@@ -477,10 +510,17 @@ fn launch(config: &MediaEngineConfig) -> io::Result<Child> {
         .spawn()
 }
 
-fn connect_until_ready(path: &Path, child: &mut Child) -> io::Result<UnixStream> {
+fn connect_until_ready(
+    path: &Path,
+    child: &mut Child,
+    stop: &MediaEngineStopHandle,
+) -> io::Result<UnixStream> {
     let deadline = Instant::now() + SOCKET_CONNECT_TIMEOUT;
 
     loop {
+        if stop.stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         match UnixStream::connect(path) {
             Ok(socket) => return Ok(socket),
             Err(connect_error) => {
@@ -506,16 +546,16 @@ fn connect_until_ready(path: &Path, child: &mut Child) -> io::Result<UnixStream>
     }
 }
 
-fn terminate_child(child: &mut Child) -> io::Result<()> {
-    if child.try_wait()?.is_some() {
-        return Ok(());
+fn terminate_child(child: &mut Child) -> io::Result<std::process::ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
     }
 
     send_signal(child.id(), SIGTERM)?;
     let deadline = Instant::now() + SHUTDOWN_GRACE;
     loop {
-        if child.try_wait()?.is_some() {
-            return Ok(());
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
         }
         if Instant::now() >= deadline {
             break;
@@ -524,7 +564,7 @@ fn terminate_child(child: &mut Child) -> io::Result<()> {
     }
 
     send_signal(child.id(), SIGKILL)?;
-    child.wait().map(|_| ())
+    child.wait()
 }
 
 fn send_signal(pid: u32, signal: i32) -> io::Result<()> {
@@ -644,6 +684,26 @@ mod tests {
         assert!(started.elapsed() < RECORD_TIMEOUT * 5);
         engine.shutdown().unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn stalled_command_abandons_the_connection() {
+        let (_peer, socket) = UnixStream::pair().unwrap();
+        let mut reader = socket.try_clone().unwrap();
+        let handle = MediaEngineHandle::from_socket_for_test(socket);
+        let payload = vec![0; MAX_SPEAKER_PCM_PAYLOAD];
+        let error = (0..64)
+            .find_map(|_| handle.send_speaker_pcm(&payload, 0).err())
+            .unwrap();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        reader
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(read_record(&mut reader).unwrap(), None);
+        assert!(handle.clear_speaker().is_err());
     }
 
     #[test]

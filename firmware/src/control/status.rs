@@ -8,9 +8,12 @@ use super::*;
 /// `stream.active`, `speaker`, `night_vision`, `ptz.pan`/`ptz.tilt`, `memory` and
 /// `temperature_c` from here.
 pub(crate) async fn status_response(inner: &Arc<ControlInner>) -> Vec<u8> {
-    let ready = inner.media.current().ok().flatten().is_some();
+    let ready = inner.media.video_ready.load(Ordering::Acquire);
+    let restarts = inner.media.restarts.load(Ordering::Relaxed);
+    let speaker_ready = inner.media.current().ok().flatten().is_some();
     let position = body_of(&ptz_position(inner).await);
-    let talkback = body_of(&talkback_status_response(inner));
+    let ptz_available = position.contains(r#""status":"ok""#);
+    let talking = speaker_ready && inner.active.load(Ordering::Acquire);
     let volume = inner.volume.load(Ordering::Acquire);
     let mode = inner.night_mode.load(Ordering::Acquire);
     let mode_name = ["auto", "night", "day"]
@@ -43,13 +46,12 @@ pub(crate) async fn status_response(inner: &Arc<ControlInner>) -> Vec<u8> {
     // geometry and the engine's readiness rather than from a stats counter this
     // firmware does not have.
     let mut payload = format!(
-        r#"{{"status":"{}","ready":{},"stream":{{"active":{},"resolution":"2304x1296","codec":"H265","uptime_sec":{uptime}}},"endpoints":{{{rtsp}"api":"{api_scheme}://{host}:{api_port}"}},"ptz":{{"pan":{},"tilt":{}}},"speaker":{{"active":{},"ready":true,"volume":{volume}}},"night_vision":{{"active":{},"mode":"{mode_name}"}},"memory":{{"total_kb":{total_kb},"free_kb":{free_kb},"available_kb":{available_kb},"cached_kb":{cached_kb}}},"api_tls":{{"enabled":{api_tls}}}"#,
+        r#"{{"status":"{}","ready":{},"stream":{{"active":{},"restarts":{restarts},"resolution":"2304x1296","codec":"H265","uptime_sec":{uptime}}},"endpoints":{{{rtsp}"api":"{api_scheme}://{host}:{api_port}"}},"ptz":{{"available":{ptz_available},"pan":{},"tilt":{}}},"speaker":{{"active":{talking},"ready":{speaker_ready},"volume":{volume}}},"night_vision":{{"active":{},"mode":"{mode_name}"}},"memory":{{"total_kb":{total_kb},"free_kb":{free_kb},"available_kb":{available_kb},"cached_kb":{cached_kb}}},"api_tls":{{"enabled":{api_tls}}}"#,
         if ready { "streaming" } else { "starting" },
         ready,
         ready,
         pan_of(&position),
         tilt_of(&position),
-        talkback.contains(r#""talking":true"#),
         night_vision,
         host = host,
         rtsp = rtsp,
@@ -140,7 +142,7 @@ fn temperature_celsius() -> Option<f32> {
 }
 
 pub(crate) fn health_response(inner: &ControlInner) -> Vec<u8> {
-    let ready = inner.media.current().ok().flatten().is_some();
+    let ready = inner.media.video_ready.load(Ordering::Acquire);
     let (status, code, reason) = if ready {
         ("ok", 200, "OK")
     } else {
@@ -155,7 +157,7 @@ pub(crate) fn health_response(inner: &ControlInner) -> Vec<u8> {
 
 pub(crate) fn talkback_status_response(inner: &ControlInner) -> Vec<u8> {
     let ready = inner.media.current().ok().flatten().is_some();
-    let talking = inner.active.load(Ordering::Acquire);
+    let talking = ready && inner.active.load(Ordering::Acquire);
     let volume = inner.volume.load(Ordering::Acquire);
     json_response(
         200,

@@ -267,7 +267,7 @@ impl ControlServer {
             api_tls,
             api_port: local_addr.port(),
             stream_endpoint: config.stream_endpoint,
-            maintenance_telnet_started: AtomicBool::new(false),
+            maintenance_lock: tokio::sync::Mutex::new(()),
             centering: AtomicBool::new(false),
             active: AtomicBool::new(false),
             next_timestamp_us: AtomicU64::new(0),
@@ -347,7 +347,7 @@ pub(crate) struct ControlInner {
     api_tls: bool,
     api_port: u16,
     stream_endpoint: Option<(&'static str, u16)>,
-    maintenance_telnet_started: AtomicBool,
+    maintenance_lock: tokio::sync::Mutex<()>,
     /// Whether a centring sweep is running. It takes about thirty seconds, so it is
     /// accepted and run outside the request that asked for it.
     centering: AtomicBool,
@@ -424,7 +424,16 @@ async fn accept_loop(listener: TcpListener, inner: Arc<ControlInner>, tls: Optio
             biased;
             _ = shutdown.wait() => break,
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { break };
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::warn!(%error, "control accept failed; retrying");
+                        tokio::select! {
+                            _ = shutdown.wait() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
+                    }
+                };
                 let Ok(local) = stream.local_addr() else { continue; };
                 let Some(address_permit) = PerAddress::admit(&per_address, peer.ip()) else {
                     continue;
@@ -516,7 +525,7 @@ async fn dispatch(
         ("POST", "/talkback/volume") => talkback_volume(inner, &request.body).await,
         ("POST", "/night_mode") => night_mode(inner, &request.body).await,
         ("POST", "/maintenance/enable") => maintenance_enable(inner).await,
-        ("POST", "/reboot") => reboot().await,
+        ("POST", "/reboot") if inner.maintenance_available => reboot().await,
         ("GET", "/ptz/position") | ("GET", "/ptz/status") => ptz_position(inner).await,
         ("POST", "/ptz/move") => ptz_move(inner, &request.body).await,
         ("POST", "/ptz/rotate") => ptz_rotate(inner, &request.body).await,
@@ -533,10 +542,10 @@ async fn maintenance_enable(inner: &Arc<ControlInner>) -> Vec<u8> {
             "maintenance endpoint requires TLS and Digest authentication",
         );
     }
-    if inner
-        .maintenance_telnet_started
-        .swap(true, Ordering::AcqRel)
-    {
+    // Serialize startup, but never cache success: the updater closes the
+    // listener when it finishes, often without rebooting the camera.
+    let _guard = inner.maintenance_lock.lock().await;
+    if maintenance_probe(MAINTENANCE_PORT).await {
         return json_response(
             200,
             "OK",
@@ -563,12 +572,6 @@ async fn maintenance_enable(inner: &Arc<ControlInner>) -> Vec<u8> {
                 let _ = child.wait();
             });
             if !maintenance_listener_is_up(MAINTENANCE_PORT).await {
-                // Seen on this camera: a clean spawn whose shell never listened.
-                // Keeping the flag armed would make that permanent for the boot,
-                // so it is cleared and the caller may ask again.
-                inner
-                    .maintenance_telnet_started
-                    .store(false, Ordering::Release);
                 tracing::error!(pid, "maintenance Telnet was spawned but never listened");
                 return error_response(503, "maintenance Telnet did not start listening");
             }
@@ -585,9 +588,6 @@ async fn maintenance_enable(inner: &Arc<ControlInner>) -> Vec<u8> {
             )
         }
         Err(error) => {
-            inner
-                .maintenance_telnet_started
-                .store(false, Ordering::Release);
             tracing::error!(%error, "could not start maintenance Telnet");
             error_response(503, "maintenance Telnet could not be started")
         }
@@ -599,16 +599,22 @@ async fn maintenance_enable(inner: &Arc<ControlInner>) -> Vec<u8> {
 /// The probe is what separates "telnetd was spawned" from "a shell can actually be
 /// reached", which is the difference between a window that works and one the
 /// operator only discovers is missing when they need it.
-async fn maintenance_listener_is_up(port: u16) -> bool {
+async fn maintenance_probe(port: u16) -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
+    matches!(
+        tokio::time::timeout(
+            LISTEN_PROBE_TIMEOUT,
+            tokio::net::TcpStream::connect(address)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+async fn maintenance_listener_is_up(port: u16) -> bool {
     let deadline = Instant::now() + MAINTENANCE_LISTEN_TIMEOUT;
     loop {
-        let attempt = tokio::time::timeout(
-            LISTEN_PROBE_TIMEOUT,
-            tokio::net::TcpStream::connect(address),
-        )
-        .await;
-        if matches!(attempt, Ok(Ok(_))) {
+        if maintenance_probe(port).await {
             return true;
         }
         if Instant::now() >= deadline {
@@ -1110,15 +1116,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maintenance_route_is_hidden_without_tls() {
+    async fn privileged_routes_are_hidden_without_tls() {
         let server = ControlServer::start(
             ControlServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0))),
             MediaEngineSlot::default(),
             None,
         )
         .expect("control server should start");
-        let response = post(server.local_addr(), "/maintenance/enable", &[]).await;
-        assert!(response.starts_with("HTTP/1.1 404 Not Found"));
+        for path in ["/maintenance/enable", "/reboot"] {
+            let response = post(server.local_addr(), path, &[]).await;
+            assert!(response.starts_with("HTTP/1.1 404 Not Found"));
+        }
     }
 
     #[tokio::test]

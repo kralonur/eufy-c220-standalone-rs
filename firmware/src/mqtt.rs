@@ -16,8 +16,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
@@ -29,6 +28,7 @@ use crate::control::{
     talkback_start, talkback_status_response, talkback_stop,
 };
 use crate::security;
+use crate::shutdown::Shutdown;
 
 /// Broker host, mapped from the boot script. Without it there is no MQTT at all.
 const HOST_ENV: &str = "MQTT_HOST";
@@ -47,11 +47,6 @@ const DEFAULT_TLS_PORT: u16 = 8883;
 const DEFAULT_TOPIC_PREFIX: &str = "eufy_c220";
 const DEFAULT_DISCOVERY_PREFIX: &str = "homeassistant";
 
-/// How long a `ptz/hold` may drive toward a calibrated limit without a release
-/// message. Its generation-owned stop cannot interrupt a newer command.
-const HOLD_TIMEOUT: Duration = Duration::from_secs(10);
-/// Poll interval for superseded holds; service closure wakes them immediately.
-const HOLD_STEP_INTERVAL: Duration = Duration::from_millis(200);
 /// PTZ speed used for every MQTT command, on the 0-10 scale.
 const COMMAND_SPEED: u8 = 5;
 
@@ -212,18 +207,11 @@ fn response_body(response: &[u8]) -> &str {
 pub(crate) struct MqttTask {
     config: MqttConfig,
     control: Arc<ControlInner>,
-    /// Set while a `ptz/hold` stepping loop is running, so a second hold replaces it
-    /// rather than racing it.
-    holding: Arc<AtomicU64>,
 }
 
 impl MqttTask {
     pub(crate) fn new(config: MqttConfig, control: Arc<ControlInner>) -> Self {
-        Self {
-            config,
-            control,
-            holding: Arc::new(AtomicU64::new(0)),
-        }
+        Self { config, control }
     }
 
     /// Run until the process ends, reconnecting after failures.
@@ -301,10 +289,14 @@ impl MqttTask {
             client.subscribe(topic, QoS::AtLeastOnce).await?;
         }
 
+        // Disconnect (including cancellation during shutdown) drops this
+        // session's only sender and wakes its generation-checked watchdogs.
+        let (_session, disconnected) = Shutdown::channel();
         let mut ticker = interval(TELEMETRY_INTERVAL);
         loop {
             tokio::select! {
                 event = eventloop.poll() => match event? {
+                    Event::Incoming(Incoming::Disconnect) => return Ok(()),
                     Event::Incoming(Incoming::ConnAck(_)) => {
                         info!(host = %self.config.host, port = self.config.port, "MQTT connected");
                         client.try_publish(
@@ -328,7 +320,7 @@ impl MqttTask {
                         warn!(topic = %publish.topic, "ignoring a retained MQTT command");
                     }
                     Event::Incoming(Incoming::Publish(publish)) => {
-                        self.handle_command(&publish.topic, &publish.payload).await;
+                        self.handle_command(&publish.topic, &publish.payload, &disconnected).await;
                         self.publish_state(&client).await;
                     }
                     _ => {}
@@ -340,7 +332,7 @@ impl MqttTask {
         }
     }
 
-    async fn handle_command(&self, topic: &str, payload: &[u8]) {
+    async fn handle_command(&self, topic: &str, payload: &[u8], disconnected: &Shutdown) {
         let payload = String::from_utf8_lossy(payload);
         let command = payload.trim();
         let prefix = &self.config.topic_prefix;
@@ -356,7 +348,6 @@ impl MqttTask {
         };
         match name {
             "ptz/set" => {
-                self.cancel_hold();
                 // Checked before it is formatted into JSON, so a payload cannot add
                 // fields of its own.
                 let direction = value.to_ascii_lowercase();
@@ -371,30 +362,26 @@ impl MqttTask {
             }
             "ptz/hold" => match value {
                 "stop" => {
-                    self.cancel_hold();
                     self.report("ptz/hold", ptz_stop(&self.control).await);
                 }
                 direction @ ("left" | "right" | "up" | "down") => {
-                    self.start_hold(direction.to_string()).await;
+                    self.start_hold(direction, disconnected).await;
                 }
                 other => warn!(%other, "ptz/hold takes left, right, up, down or stop"),
             },
             "ptz/move" => match value {
                 "stop" | "off" | "" => {
-                    self.cancel_hold();
                     self.report("ptz/move", ptz_stop(&self.control).await);
                 }
                 direction @ ("left" | "right" | "up" | "down") => {
-                    self.start_hold(direction.to_string()).await;
+                    self.start_hold(direction, disconnected).await;
                 }
                 other => warn!(%other, "ptz/move takes left, right, up, down or stop"),
             },
             "ptz/calibrate" => {
-                self.cancel_hold();
                 self.report("ptz/calibrate", ptz_center(&self.control).await);
             }
             "ptz/center" => {
-                self.cancel_hold();
                 self.report("ptz/center", ptz_center(&self.control).await);
             }
             "night_mode/set" => {
@@ -425,35 +412,10 @@ impl MqttTask {
         }
     }
 
-    /// Rotate while the button is held: one continuous motor command, ended by
-    /// `ptz/hold stop`, any other movement command, or [`HOLD_TIMEOUT`] as a safety
-    /// net in case the release message never arrives.
-    async fn start_hold(&self, direction: String) {
-        let generation = self.holding.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    async fn start_hold(&self, direction: &str, disconnected: &Shutdown) {
         let body = format!(r#"{{"direction":"{direction}","speed":{COMMAND_SPEED}}}"#);
-        let (response, motion) = ptz_rotate_owned(&self.control, body.as_bytes()).await;
+        let response = ptz_rotate_owned(&self.control, body.as_bytes(), disconnected.clone()).await;
         self.report("ptz/hold", response);
-        let Some(motion) = motion else {
-            return;
-        };
-        let mut shutdown = self.control.shutdown();
-        let holding = Arc::clone(&self.holding);
-        tokio::spawn(async move {
-            let deadline = Instant::now() + HOLD_TIMEOUT;
-            while holding.load(Ordering::Acquire) == generation && Instant::now() < deadline {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.wait() => break,
-                    _ = sleep(HOLD_STEP_INTERVAL) => {},
-                }
-            }
-            // An old release/timeout never stops a newer HTTP or MQTT move.
-            let _ = tokio::task::spawn_blocking(move || motion.stop()).await;
-        });
-    }
-
-    fn cancel_hold(&self) {
-        self.holding.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Log what a command answered; the HTTP status line is enough to tell success.

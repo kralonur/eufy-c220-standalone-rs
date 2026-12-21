@@ -791,59 +791,69 @@ pub(crate) async fn ptz_move(inner: &Arc<ControlInner>, body: &[u8]) -> Vec<u8> 
     }
 }
 
-/// Rotate until told to stop.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Rotate until stopped or the lost-release watchdog expires.
 ///
 /// A held button wants this, not steps: every step carries its own acceleration and
 /// settling, so stepping a held direction starts and stops the motor several times a
 /// second and reads as a stutter rather than a pan.
 pub(crate) async fn ptz_rotate(inner: &Arc<ControlInner>, body: &[u8]) -> Vec<u8> {
-    ptz_rotate_owned(inner, body).await.0
+    ptz_rotate_owned(inner, body, inner.shutdown()).await
 }
 
 pub(crate) async fn ptz_rotate_owned(
     inner: &Arc<ControlInner>,
     body: &[u8],
-) -> (Vec<u8>, Option<crate::ptz::Motion>) {
+    lifetime: Shutdown,
+) -> Vec<u8> {
     let direction = match parse_json_string_field(body, "direction")
         .ok()
         .and_then(|value| PtzDirection::parse(&value))
     {
         Some(direction) => direction,
-        None => {
-            return (
-                error_response(400, "PTZ direction must be left, right, up, or down"),
-                None,
-            );
-        }
+        None => return error_response(400, "PTZ direction must be left, right, up, or down"),
     };
     let speed = match parse_optional_json_u32_field(body, "speed", 5) {
         Ok(speed) if speed <= 10 => speed as u8,
-        Ok(_) => {
-            return (
-                error_response(400, "PTZ speed must be between 0 and 10"),
-                None,
-            );
-        }
-        Err(error) => return (error_response(400, &error), None),
+        Ok(_) => return error_response(400, "PTZ speed must be between 0 and 10"),
+        Err(error) => return error_response(400, &error),
     };
-    let operation = move |ptz: &Arc<PtzController>| {
-        if direction == PtzDirection::Stop {
-            ptz.stop().map(|_| None)
-        } else {
-            ptz.start_owned(direction, speed).map(Some)
-        }
-    };
-    match send_ptz(inner, operation).await {
-        Ok(motion) => (
-            json_response(
-                200,
-                "OK",
-                &format!(r#"{{"status":"ok","direction":"{direction}","speed":{speed}}}"#),
-            ),
-            motion,
+    match ptz_continuous(inner, direction, speed, MOVE_TIMEOUT, lifetime).await {
+        Ok(()) => json_response(
+            200,
+            "OK",
+            &format!(r#"{{"status":"ok","direction":"{direction}","speed":{speed}}}"#),
         ),
-        Err(error) => (ptz_error_response(error), None),
+        Err(error) => ptz_error_response(error),
     }
+}
+
+async fn ptz_continuous(
+    inner: &Arc<ControlInner>,
+    direction: PtzDirection,
+    speed: u8,
+    timeout: Duration,
+    lifetime: Shutdown,
+) -> Result<(), PtzFailure> {
+    send_ptz(inner, move |ptz| {
+        if direction == PtzDirection::Stop {
+            return ptz.stop();
+        }
+        // Arm inside the blocking worker: dropping the request while the
+        // driver runs must not strand a successful move without a timer.
+        let motion = ptz.start_owned(direction, speed)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::spawn(async move {
+            if let Err(error) = motion.watch(deadline, lifetime).await
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                tracing::warn!(%error, "PTZ watchdog stop failed");
+            }
+        });
+        Ok(())
+    })
+    .await
 }
 
 pub(crate) async fn ptz_stop(inner: &Arc<ControlInner>) -> Vec<u8> {

@@ -21,8 +21,6 @@ const PASSWORD_DIGEST: &str = "http://docs.oasis-open.org/wss/2004/01/oasis-2004
 const VELOCITY_SPACE: &str = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace";
 /// One logical camera/profile, configuration and physical PTZ node.
 const TOKEN: &str = "c220";
-/// Match the existing MQTT lost-release safety policy; no move outlives ten seconds.
-const MOVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Minimum bounded movement request matches the driver's 100 ms position poll.
 const MIN_MOVE_TIMEOUT: Duration = Duration::from_millis(100);
 /// Map normalized ONVIF velocities onto the existing public 0..10 PTZ scale.
@@ -221,15 +219,8 @@ impl Service {
             (PTZ, "ContinuousMove") => {
                 if !valid_token(action, PTZ, "ProfileToken") { return fault("InvalidArgVal", "Unknown profile"); }
                 let Ok((direction,speed,timeout)) = movement(action) else { return fault("InvalidArgVal", "Use one finite pan/tilt axis in [-1,1], no zoom, timeout 0.1-10 seconds"); };
-                if direction == PtzDirection::Stop {
-                    if send_ptz(inner, |ptz| ptz.stop()).await.is_err() { return fault("ActionNotSupported", "PTZ unavailable"); }
-                } else {
-                    let Ok(motion) = send_ptz(inner, move |ptz| ptz.start_owned(direction,speed)).await else { return fault("ActionNotSupported", "PTZ unavailable"); };
-                    let mut shutdown = inner.shutdown();
-                    tokio::spawn(async move {
-                        tokio::select! { biased; _ = shutdown.wait() => {}, _ = tokio::time::sleep(timeout) => {} }
-                        let _ = tokio::task::spawn_blocking(move || motion.stop()).await;
-                    });
+                if ptz_continuous(inner, direction, speed, timeout, inner.shutdown()).await.is_err() {
+                    return fault("ActionNotSupported", "PTZ unavailable");
                 }
                 String::new()
             }

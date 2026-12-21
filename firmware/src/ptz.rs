@@ -142,7 +142,21 @@ impl Calibration<'_> {
 }
 
 impl Motion {
-    pub fn stop(self) -> io::Result<()> {
+    pub(crate) async fn watch(
+        self,
+        deadline: tokio::time::Instant,
+        mut lifetime: crate::shutdown::Shutdown,
+    ) -> io::Result<()> {
+        tokio::select! {
+            _ = lifetime.wait() => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+        }
+        tokio::task::spawn_blocking(move || self.stop())
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    fn stop(self) -> io::Result<()> {
         self.controller
             .command(None, Some(self.generation), "owned PTZ stop")
             .map(|_| ())
@@ -306,16 +320,9 @@ impl PtzController {
                 "PTZ calibration cancelled",
             ));
         }
-        let generation = match expected {
-            Some(generation) => {
-                self.check_generation(generation)?;
-                generation
-            }
-            None => self
-                .generation
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1),
-        };
+        if let Some(generation) = expected {
+            self.check_generation(generation)?;
+        }
         let request = if arguments.is_some() {
             PTZ_IOC_MOVE
         } else {
@@ -326,7 +333,13 @@ impl PtzController {
         // valid throughout ioctl. Token checks and commands share the same lock.
         let result = unsafe { ioctl(file.as_raw_fd(), request, arguments) };
         check_ioctl(result, operation)?;
-        Ok(generation)
+        // Commit ownership under the ioctl lock only after success. Failed
+        // replacements must leave the previous motion's watchdog armed.
+        Ok(expected.unwrap_or_else(|| {
+            self.generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1)
+        }))
     }
 
     /// Read current position as `(pan, tilt)` degrees.
@@ -586,6 +599,52 @@ mod tests {
                 .kind(),
             io::ErrorKind::Interrupted
         );
+    }
+
+    #[tokio::test]
+    async fn failed_replacements_leave_the_motion_watchdog_armed() {
+        // A directory rejects motor ioctls. An owned stop reaching ioctl
+        // (rather than returning Interrupted) proves ownership survived.
+        let controller = Arc::new(PtzController {
+            file: Mutex::new(File::open(".").unwrap()),
+            generation: AtomicU64::new(1),
+        });
+        let motion = Motion {
+            controller: controller.clone(),
+            generation: 1,
+        };
+        assert!(controller.start_owned(PtzDirection::Up, 5).is_err());
+        assert!(controller.stop().is_err());
+        let (_owner, lifetime) = crate::shutdown::Shutdown::channel();
+        let error = motion
+            .watch(tokio::time::Instant::now(), lifetime)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("owned PTZ stop failed"));
+    }
+
+    #[tokio::test]
+    async fn session_disconnect_wakes_only_its_owned_stop() {
+        let controller = Arc::new(PtzController {
+            file: Mutex::new(File::open(".").unwrap()),
+            generation: AtomicU64::new(2),
+        });
+        let (session, disconnected) = crate::shutdown::Shutdown::channel();
+        drop(session);
+        for (generation, expected) in [(1, io::ErrorKind::Interrupted), (2, io::ErrorKind::Other)] {
+            let motion = Motion {
+                controller: controller.clone(),
+                generation,
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                motion.watch(deadline, disconnected.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap_err().kind(), expected);
+        }
     }
 
     #[test]

@@ -85,6 +85,7 @@ pub(super) struct CodecState {
 
 pub(super) struct Inspection {
     pub changed: bool,
+    pub vcl: bool,
     pub keyframe: bool,
 }
 
@@ -95,9 +96,31 @@ impl CodecState {
             && (self.codec == VideoCodec::H264 || self.vps.is_some())
     }
 
+    /// Do not pin large SDP-only sets in every slot of the video ring.
+    pub fn rtp_snapshot(&self) -> Self {
+        if self.has_parameters()
+            && self
+                .vps
+                .iter()
+                .chain(&self.sps)
+                .chain(&self.pps)
+                .map(Bytes::len)
+                .sum::<usize>()
+                <= RTP_PAYLOAD_MTU
+        {
+            self.clone()
+        } else {
+            Self {
+                codec: self.codec,
+                ..Self::default()
+            }
+        }
+    }
+
     pub fn inspect(&mut self, codec: VideoCodec, data: &[u8]) -> io::Result<Inspection> {
         let mut info = Inspection {
             changed: false,
+            vcl: false,
             keyframe: false,
         };
         if self.codec != codec {
@@ -112,6 +135,7 @@ impl CodecState {
                 continue;
             };
             info.changed |= self.update_parameter(kind, nal)?;
+            info.vcl |= is_vcl(codec, kind);
             info.keyframe |= match codec {
                 VideoCodec::H264 => kind == H264_IDR_TYPE,
                 VideoCodec::H265 => H265_IRAP_TYPES.contains(&kind),
@@ -145,10 +169,14 @@ fn nal_type(codec: VideoCodec, nal: &[u8]) -> Option<u8> {
     match codec {
         VideoCodec::H264 => nal
             .first()
+            .filter(|_| nal.len() > 1)
             .filter(|byte| **byte & H264_FORBIDDEN_BIT == 0)
             .map(|byte| byte & H264_TYPE_MASK)
             .filter(|kind| (1..=H264_LAST_SINGLE_NAL_TYPE).contains(kind)),
-        VideoCodec::H265 => (nal.len() >= 2).then(|| (nal[0] >> 1) & H265_TYPE_MASK),
+        // A header alone isn't a picture. Reject forbidden_zero_bit and
+        // nuh_temporal_id_plus1 == 0 before either inspection or packetization.
+        VideoCodec::H265 => (nal.len() > 2 && nal[0] & 0x80 == 0 && nal[1] & 7 != 0)
+            .then(|| (nal[0] >> 1) & H265_TYPE_MASK),
     }
 }
 
@@ -186,7 +214,12 @@ impl RtpClock {
             return timestamp as u32;
         };
         let previous = self.last_source_us;
-        let source_us = previous.map_or(source_us, |last| source_us.max(last));
+        // Keep the one-tick regression guard but resume normal cadence from
+        // the new capture epoch instead of waiting for the old one to catch up.
+        if previous.is_some_and(|last| source_us < last) {
+            self.source_base_us = Some(source_us);
+            self.base_rtp = self.value.saturating_add(1);
+        }
         self.last_source_us = Some(source_us);
         let base = *self.source_base_us.get_or_insert_with(|| {
             self.base_rtp = self.value;
@@ -264,23 +297,20 @@ impl RtpStream {
 }
 
 pub(super) struct VideoPacketizer {
-    parameters: CodecState,
+    codec: VideoCodec,
     stream: RtpStream,
 }
 
 impl VideoPacketizer {
     pub fn new(codec: VideoCodec, ssrc: u32) -> Self {
         Self {
-            parameters: CodecState {
-                codec,
-                ..CodecState::default()
-            },
+            codec,
             stream: RtpStream::new(ssrc),
         }
     }
 
     pub fn codec(&self) -> VideoCodec {
-        self.parameters.codec
+        self.codec
     }
 
     pub fn append_rtp_into(
@@ -299,22 +329,14 @@ impl VideoPacketizer {
             let Some(kind) = nal_type(frame.codec, nal) else {
                 continue;
             };
-            self.parameters.update_parameter(kind, nal)?;
             if !is_vcl(frame.codec, kind) {
                 continue;
             }
-            // Parameter sets precede the slices that use them in Annex-B.
-            // Update and packetize in one pass; a second whole-frame scan made
-            // the HEVC path slower despite eliminating fragment allocations.
-            let random_access = match frame.codec {
-                VideoCodec::H264 => kind == H264_IDR_TYPE,
-                VideoCodec::H265 => H265_IRAP_TYPES.contains(&kind),
-            };
             if last_packet.is_none()
-                && (frame.keyframe || random_access)
-                && self.parameters.has_parameters()
+                && let Some(parameters) = &frame.keyframe_parameters
+                && parameters.has_parameters()
             {
-                self.append_parameters(channel, timestamp, batch)?;
+                self.append_parameters(parameters, channel, timestamp, batch)?;
             }
             if nal.len() <= RTP_PAYLOAD_MTU {
                 last_packet = Some(self.stream.append(
@@ -368,22 +390,16 @@ impl VideoPacketizer {
 
     fn append_parameters(
         &mut self,
+        parameters: &CodecState,
         channel: u8,
         timestamp: u32,
         batch: &mut Vec<u8>,
     ) -> io::Result<()> {
-        let sets = match self.codec() {
-            VideoCodec::H264 => [
-                None,
-                self.parameters.sps.as_deref(),
-                self.parameters.pps.as_deref(),
-            ],
-            VideoCodec::H265 => [
-                self.parameters.vps.as_deref(),
-                self.parameters.sps.as_deref(),
-                self.parameters.pps.as_deref(),
-            ],
-        };
+        let sets = [
+            parameters.vps.as_deref(),
+            parameters.sps.as_deref(),
+            parameters.pps.as_deref(),
+        ];
         let header_len = if self.codec() == VideoCodec::H264 {
             1
         } else {
@@ -572,19 +588,22 @@ mod bounds_tests {
         }
         let mut packetizer = VideoPacketizer::new(VideoCodec::H265, 1);
         let mut batch = Vec::new();
-        let mut frame = VideoFrame {
+        let mut state = CodecState::default();
+        assert!(
+            !state
+                .inspect(VideoCodec::H265, &parameter_data)
+                .unwrap()
+                .vcl
+        );
+        let mut data = vec![0xab; c220_media_protocol::MAX_PAYLOAD_LEN];
+        data[..6].copy_from_slice(&[0, 0, 0, 1, 19 << 1, 1]); // HEVC IDR_W_RADL, layer zero.
+        let frame = VideoFrame {
             sequence: 0,
-            data: Bytes::from(parameter_data),
-            keyframe: false,
+            data: Bytes::from(data),
+            keyframe_parameters: Some(state.rtp_snapshot()),
             codec: VideoCodec::H265,
             timestamp_us: None,
         };
-        packetizer.append_rtp_into(&frame, 0, &mut batch).unwrap();
-        assert!(batch.is_empty());
-        let mut data = vec![0xab; c220_media_protocol::MAX_PAYLOAD_LEN];
-        data[..6].copy_from_slice(&[0, 0, 0, 1, 19 << 1, 1]); // HEVC IDR_W_RADL, layer zero.
-        frame.data = Bytes::from(data);
-        frame.keyframe = true;
         packetizer.append_rtp_into(&frame, 0, &mut batch).unwrap();
         assert_eq!(
             usize::from(u16::from_be_bytes([batch[2], batch[3]])),
@@ -601,11 +620,11 @@ mod bounds_tests {
         assert!(codec.inspect(VideoCodec::H264, &parameter).is_err());
         assert!(codec.sps.is_none());
         // Tiny valid NALs can amplify RTP headers far beyond encoded byte size.
-        let data = [0, 0, 1, 2, 1].repeat(MAX_BATCH_BYTES / 18 + 1);
+        let data = [0, 0, 1, 2, 1, 0x80].repeat(MAX_BATCH_BYTES / 19 + 1);
         let frame = VideoFrame {
             sequence: 0,
             data: Bytes::from(data),
-            keyframe: false,
+            keyframe_parameters: None,
             codec: VideoCodec::H265,
             timestamp_us: None,
         };

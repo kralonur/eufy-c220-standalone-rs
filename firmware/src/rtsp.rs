@@ -329,7 +329,8 @@ enum VideoPayload<'a> {
 struct VideoFrame {
     sequence: u64,
     data: Bytes,
-    keyframe: bool,
+    // Some only for random access; never consult a newer live cache during recovery.
+    keyframe_parameters: Option<CodecState>,
     codec: VideoCodec,
     timestamp_us: Option<u64>,
 }
@@ -479,6 +480,21 @@ impl RtspServer {
         self.inner.talkback.set(sink)
     }
 
+    /// Forget the old encoder's SDP and force active readers to wait for a
+    /// recovery keyframe on the next source, without closing their sessions.
+    pub fn reset_source(&self) -> io::Result<()> {
+        *self
+            .inner
+            .codec
+            .write()
+            .map_err(|_| io::Error::other("RTSP codec state lock poisoned"))? =
+            CodecState::default();
+        self.inner
+            .next_video_sequence
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Detach the speaker before the media engine is shut down.
     pub fn clear_talkback_sink(&self) -> io::Result<()> {
         self.inner.talkback.clear()
@@ -498,6 +514,7 @@ impl RtspServer {
             codec,
             timestamp_us,
         )
+        .map(drop)
     }
 
     fn publish_video(
@@ -506,16 +523,31 @@ impl RtspServer {
         keyframe: bool,
         codec: VideoCodec,
         timestamp_us: Option<u64>,
-    ) -> io::Result<()> {
-        let length = match &payload {
-            VideoPayload::Borrowed(data) => data.len(),
-            VideoPayload::Owned(data) => data.len(),
+    ) -> io::Result<bool> {
+        let bytes = match &payload {
+            VideoPayload::Borrowed(data) => *data,
+            VideoPayload::Owned(data) => data.as_slice(),
         };
-        if length == 0 || length > c220_media_protocol::MAX_PAYLOAD_LEN {
+        if bytes.is_empty() || bytes.len() > c220_media_protocol::MAX_PAYLOAD_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "video access unit must be nonempty and fit the media protocol limit",
             ));
+        }
+        let mut state = self
+            .inner
+            .codec
+            .write()
+            .map_err(|_| io::Error::other("RTSP codec state lock poisoned"))?;
+        let inspection = state.inspect(codec, bytes)?;
+        let keyframe_parameters =
+            (inspection.vcl && (keyframe || inspection.keyframe)).then(|| state.rtp_snapshot());
+        drop(state);
+        if inspection.changed {
+            self.inner.codec_ready.notify_waiters();
+        }
+        if !inspection.vcl {
+            return Ok(false);
         }
         // Advance even when a byte-bound drop never enters broadcast's ring.
         // Receivers detect holes and wait for a decodable keyframe.
@@ -529,20 +561,11 @@ impl RtspServer {
         };
         let Some(data) = data else {
             tracing::debug!("dropping video frame: shared payload budget exhausted");
-            return Ok(());
+            return Ok(false);
         };
-        let inspection = self
-            .inner
-            .codec
-            .write()
-            .map_err(|_| io::Error::other("RTSP codec state lock poisoned"))?
-            .inspect(codec, &data)?;
-        if inspection.changed {
-            self.inner.codec_ready.notify_waiters();
-        }
         let frame = VideoFrame {
             sequence,
-            keyframe: keyframe || inspection.keyframe,
+            keyframe_parameters,
             data,
             codec,
             timestamp_us,
@@ -551,12 +574,18 @@ impl RtspServer {
             .video_access_units_published
             .fetch_add(1, Ordering::Relaxed);
         let _ = self.inner.media_tx.send(frame);
-        Ok(())
+        Ok(true)
     }
 
     /// Publish a video record, transferring its payload into the media bus
     /// without copying the access unit.
     pub fn push_video_record(&self, record: MediaRecord) -> io::Result<()> {
+        self.push_video_record_checked(record).map(drop)
+    }
+
+    /// True for an accepted picture, even without viewers. Metadata updates
+    /// the codec cache but, like a budget drop, is not video progress.
+    pub fn push_video_record_checked(&self, record: MediaRecord) -> io::Result<bool> {
         if record.kind != RecordKind::VIDEO {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -676,14 +705,27 @@ impl RtspServer {
     }
 }
 
+// A pending connection can abort, or descriptors can run out temporarily.
+// Back off inside the shutdown select so even a persistent error is cancellable.
+async fn accept_with_retry<T, F: Future<Output = io::Result<T>>>(
+    mut accept: impl FnMut() -> F,
+) -> T {
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => tracing::debug!(%error, "RTSP accept failed; retrying"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn accept_loop(listener: TcpListener, inner: Arc<RtspServerInner>, tls: Option<TlsAcceptor>) {
     let mut shutdown = inner.shutdown.clone();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.wait() => break,
-            accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { break };
+            (stream, peer) = accept_with_retry(|| listener.accept()) => {
                 let Ok(permit) = Arc::clone(&inner.connections).try_acquire_owned() else {
                     continue;
                 };
@@ -1117,7 +1159,7 @@ async fn media_loop(
             waiting_for_keyframe = true;
         }
         previous_sequence = Some(frame.sequence);
-        if waiting_for_keyframe && !frame.keyframe {
+        if waiting_for_keyframe && frame.keyframe_parameters.is_none() {
             continue;
         }
 
@@ -1296,18 +1338,87 @@ mod tests {
         assert_eq!(nalus, [vec![0x67, 1, 2].as_slice(), &[0x68, 3, 4]]);
     }
 
+    #[tokio::test]
+    async fn accept_retries_after_an_aborted_connection() {
+        let mut attempts = [Err(io::ErrorKind::ConnectionAborted.into()), Ok(42)].into_iter();
+        let accepted = accept_with_retry(|| std::future::ready(attempts.next().unwrap())).await;
+        assert_eq!(accepted, 42);
+    }
+
+    #[tokio::test]
+    async fn only_accepted_pictures_count_and_recovery_uses_their_own_parameters() {
+        let mut config = RtspServerConfig::new((Ipv4Addr::LOCALHOST, 0).into());
+        config.plaintext_enabled = false;
+        let server = RtspServer::start(config).unwrap();
+        let record = |payload| MediaRecord {
+            kind: RecordKind::VIDEO,
+            codec: 1,
+            keyframe: false,
+            timestamp_us: 0,
+            payload,
+        };
+        let picture = vec![0, 0, 1, 0x65, 0x88];
+        assert!(
+            server
+                .push_video_record_checked(record(picture.clone()))
+                .unwrap()
+        );
+        let mut rx = server.inner.media_tx.subscribe();
+        let mut metadata = record(vec![0, 0, 1, 0x67, 0xaa, 0, 0, 1, 0x68, 0xbb]);
+        metadata.keyframe = true;
+        assert!(!server.push_video_record_checked(metadata).unwrap());
+        assert!(server.sdp().is_some());
+        let mut oversized = Vec::with_capacity(MEDIA_BUDGET_BYTES as usize + 1);
+        oversized.extend_from_slice(&picture);
+        assert!(!server.push_video_record_checked(record(oversized)).unwrap());
+        assert!(server.push_video_record_checked(record(picture)).unwrap());
+        assert!(
+            !server
+                .push_video_record_checked(record(vec![0, 0, 1, 0x67, 0xcc]))
+                .unwrap()
+        );
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(frame.sequence, 2);
+        assert!(rx.is_empty());
+        assert_eq!(server.stats().video_access_units_published, 2);
+        let mut batch = Vec::new();
+        VideoPacketizer::new(VideoCodec::H264, 1)
+            .append_rtp_into(&frame, 0, &mut batch)
+            .unwrap();
+        let packets = rtp_packets(&batch);
+        assert_eq!(
+            &packets[0][RTP_HEADER_LEN..],
+            &[0x78, 0, 2, 0x67, 0xaa, 0, 2, 0x68, 0xbb]
+        );
+        assert_eq!(&packets[1][RTP_HEADER_LEN..], &[0x65, 0x88]);
+        server.reset_source().unwrap();
+        assert!(server.sdp().is_none());
+        server
+            .push_video_record(record(vec![0, 0, 1, 0x65, 0x99]))
+            .unwrap();
+        let restart = rx.try_recv().unwrap();
+        assert_eq!(restart.sequence, 4);
+        assert!(!restart.keyframe_parameters.unwrap().has_parameters());
+    }
+
+    fn test_keyframe(codec: VideoCodec, data: Vec<u8>) -> VideoFrame {
+        let mut state = CodecState::default();
+        assert!(state.inspect(codec, &data).unwrap().keyframe);
+        VideoFrame {
+            sequence: 0,
+            data: Bytes::from(data),
+            codec,
+            keyframe_parameters: Some(state.rtp_snapshot()),
+            timestamp_us: None,
+        }
+    }
+
     #[test]
     fn h264_packetizer_emits_parameter_set_and_fragmented_rtp() {
         let mut packetizer = VideoPacketizer::new(VideoCodec::H264, 0x1234_5678);
         let mut frame = h264_parameter_frame();
         frame.extend_from_slice(&[0; 3_000]);
-        let frame = VideoFrame {
-            sequence: 0,
-            data: Bytes::from(frame),
-            codec: VideoCodec::H264,
-            keyframe: true,
-            timestamp_us: None,
-        };
+        let frame = test_keyframe(VideoCodec::H264, frame);
         let mut batch = Vec::new();
         packetizer.append_rtp_into(&frame, 0, &mut batch).unwrap();
         let packets = rtp_packets(&batch)
@@ -1323,13 +1434,7 @@ mod tests {
     #[test]
     fn h265_packetizer_keeps_vcl_after_parameter_aggregation() {
         let mut packetizer = VideoPacketizer::new(VideoCodec::H265, 0x1234_5678);
-        let frame = VideoFrame {
-            sequence: 0,
-            data: Bytes::from(h265_parameter_frame()),
-            codec: VideoCodec::H265,
-            keyframe: true,
-            timestamp_us: None,
-        };
+        let frame = test_keyframe(VideoCodec::H265, h265_parameter_frame());
         let mut batch = Vec::new();
         packetizer.append_rtp_into(&frame, 0, &mut batch).unwrap();
         let packets = rtp_packets(&batch)

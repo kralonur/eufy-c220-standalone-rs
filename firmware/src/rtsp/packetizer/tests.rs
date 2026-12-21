@@ -4,6 +4,19 @@ use rtp::packetizer::Depacketizer;
 use std::hint::black_box;
 use std::time::Instant;
 
+#[test]
+fn truncated_and_invalid_headers_are_not_video_progress() {
+    let mut state = CodecState::default();
+    for (codec, bytes) in [
+        (VideoCodec::H264, &[0, 0, 1, 0x65][..]),
+        (VideoCodec::H265, &[0, 0, 1, 0x26, 1]),
+        (VideoCodec::H265, &[0, 0, 1, 0xa6, 1, 0x80]),
+        (VideoCodec::H265, &[0, 0, 1, 0x26, 0, 0x80]),
+    ] {
+        assert!(!state.inspect(codec, bytes).unwrap().vcl);
+    }
+}
+
 // Protect FU headers, exact-MTU end bits, sequence wrap and marker placement
 // through the actual interleaved batch consumed by an RTSP client.
 #[test]
@@ -26,7 +39,10 @@ fn packetization_round_trips_fragmented_access_units() {
                 sequence: 0,
                 data: Bytes::from(data),
                 codec,
-                keyframe: true,
+                keyframe_parameters: Some(CodecState {
+                    codec,
+                    ..CodecState::default()
+                }),
                 timestamp_us: Some(1_000_000),
             };
             let mut packetizer = VideoPacketizer::new(codec, 0x1234_5678);
@@ -83,7 +99,9 @@ fn capture_clock_handles_wrap_regression_and_missing_timestamps() {
     let after = video(Some(47_721_924_666));
     assert!(after < before);
     assert_eq!(after.wrapping_sub(before), 5_999);
-    assert_eq!(video(Some(1)), after.wrapping_add(1));
+    let restart = video(Some(1));
+    assert_eq!(restart, after.wrapping_add(1));
+    assert_eq!(video(Some(100_001)).wrapping_sub(restart), 9_000);
     let mut clock = RtpClock::default();
     let mut audio = |time| clock.timestamp(time, RTP_AUDIO_CLOCK_RATE, AUDIO_FRAME_LEN as u32);
     assert_eq!(audio(None), 0);
@@ -91,6 +109,8 @@ fn capture_clock_handles_wrap_regression_and_missing_timestamps() {
     assert_eq!(audio(Some(1_020_000)), 320);
     assert_eq!(audio(None), 480);
     assert_eq!(audio(Some(2_000_000)), 640);
+    assert_eq!(audio(Some(0)), 641);
+    assert_eq!(audio(Some(20_000)), 801);
 }
 
 // Manual measurement, not a CI timing assertion. Exercise the production batch
@@ -111,7 +131,7 @@ fn benchmark_media_packetization() {
                 sequence: 0,
                 data: Bytes::from(data),
                 codec,
-                keyframe: false,
+                keyframe_parameters: None,
                 timestamp_us: Some(1_000_000),
             };
             let mut packetizer = VideoPacketizer::new(codec, 0x1234_5678);

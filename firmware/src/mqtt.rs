@@ -12,6 +12,7 @@
 #[cfg(test)]
 mod tests;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -528,8 +529,21 @@ impl MqttTask {
 
     /// Publish Home Assistant discovery documents, one per entity.
     fn publish_discovery(&self, client: &AsyncClient) {
-        let prefix = &self.config.topic_prefix;
         let discovery = &self.config.discovery_prefix;
+        for (topic, payload) in Self::discovery_messages(discovery, &self.config.topic_prefix) {
+            publish(client, topic, payload);
+        }
+        info!(prefix = %discovery, "published Home Assistant discovery");
+    }
+
+    fn discovery_messages(discovery: &str, prefix: &str) -> impl Iterator<Item = (String, String)> {
+        // HA needs a single [A-Za-z0-9_-] node level. Reserve the encoding
+        // marker to avoid collisions, leaving ordinary node names unchanged.
+        let node = if prefix.contains(['/', '.']) || prefix.starts_with("b64_") {
+            format!("b64_{}", URL_SAFE_NO_PAD.encode(prefix))
+        } else {
+            prefix.to_owned()
+        };
         let device = format!(
             r#""device":{{"identifiers":["{prefix}"],"name":"Eufy C220","manufacturer":"eufy","model":"C220"}}"#
         );
@@ -607,13 +621,13 @@ impl MqttTask {
         // without it the entities exist but no camera ever appears under the MQTT
         // integration. The id has to stay stable across restarts, because it is what
         // the registry keys on.
-        for (component, object, payload) in entities {
-            publish(
-                client,
-                format!("{discovery}/{component}/{prefix}/{object}/config"),
-                payload,
-            );
-        }
-        info!(prefix = %discovery, "published Home Assistant discovery");
+        entities
+            .into_iter()
+            .map(move |(component, object, payload)| {
+                (
+                    format!("{discovery}/{component}/{node}/{object}/config"),
+                    payload,
+                )
+            })
     }
 }

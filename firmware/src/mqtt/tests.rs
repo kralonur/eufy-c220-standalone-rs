@@ -18,6 +18,29 @@ fn topic_prefixes_are_plain_topic_levels() {
     );
 }
 
+#[test]
+fn discovery_encodes_only_the_node_not_entity_ids_or_topics() {
+    let prefix = "home/cams/front.door";
+    let node = format!("b64_{}", URL_SAFE_NO_PAD.encode(prefix));
+    let messages: Vec<_> = MqttTask::discovery_messages("site/ha", prefix).collect();
+    assert!(!messages.is_empty());
+    for (topic, payload) in messages {
+        let levels: Vec<_> = topic.strip_prefix("site/ha/").unwrap().split('/').collect();
+        assert_eq!(levels.len(), 4);
+        assert_eq!(levels[1], node);
+        assert_eq!(levels[3], "config");
+        assert!(payload.contains(&format!(r#""unique_id":"{prefix}_{}""#, levels[2])));
+        assert!(payload.contains(&format!(r#""identifiers":["{prefix}"]"#)));
+        assert!(payload.contains(&format!(r#"_topic":"{prefix}/"#)));
+    }
+    let first = |prefix: &str| MqttTask::discovery_messages("ha", prefix).next().unwrap().0;
+    assert_ne!(first(prefix), first(&node));
+    assert_eq!(
+        first("eufy_c220"),
+        "ha/binary_sensor/eufy_c220/status/config"
+    );
+}
+
 // Missing CA configuration must fail before credentials or commands can be
 // transmitted; it must never select the old plaintext transport.
 #[test]

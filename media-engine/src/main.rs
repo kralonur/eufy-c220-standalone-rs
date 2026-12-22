@@ -8,13 +8,12 @@
 //! On a development host the same engine runs unchanged with the mock backend,
 //! which is how the daemon-facing protocol is exercised without hardware.
 
-#![cfg_attr(target_arch = "arm", no_std)]
-#![cfg_attr(target_arch = "arm", no_main)]
+#![cfg_attr(all(target_arch = "arm", not(test)), no_std, no_main)]
 
 // Used by the command-line collector on the camera, where `std` is unavailable.
 extern crate alloc;
 
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", not(test)))]
 mod camera {
     //! The camera runtime: entry stub, allocator and panic handler.
 

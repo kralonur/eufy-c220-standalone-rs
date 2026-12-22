@@ -16,7 +16,7 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 CAMERA_ROOT=${CAMERA_ROOT:-"$REPO_ROOT/native/camera-rootfs"}
 TARGET=armv7-unknown-linux-musleabihf
 OUT=${1:-"${OUT:-$REPO_ROOT/dist/c220-media-engine-rust}"}
-SHIM_DIR=${SHIM_DIR:-"$REPO_ROOT/target/native/c220-media-engine/shim"}
+SHIM_DIR=${SHIM_DIR:-"${CARGO_TARGET_DIR:-$REPO_ROOT/target}/native/c220-media-engine/shim"}
 # The device paths are linked by default. `ENGINE_FEATURES=` builds the
 # hardware-free binary, which is the one an emulator can run: it links no vendor
 # libraries, so nothing faults before its first statement.
@@ -48,6 +48,6 @@ CAMERA_ROOT="$CAMERA_ROOT" \
     cargo build --release --locked --target "$TARGET" -p c220-media-engine \
         --bin c220-media-engine ${FEATURES:+--features "$FEATURES"}
 
-cp "$REPO_ROOT/target/$TARGET/release/c220-media-engine" "$OUT"
+cp "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/$TARGET/release/c220-media-engine" "$OUT"
 file "$OUT"
 ls -la "$OUT"

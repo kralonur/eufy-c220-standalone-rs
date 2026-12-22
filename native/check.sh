@@ -12,7 +12,8 @@ REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO_ROOT"
 
 TARGET=armv7-unknown-linux-musleabihf
-ARTIFACT="target/$TARGET/release/c220-firmware"
+target_dir=${CARGO_TARGET_DIR:-target}
+ARTIFACT="$target_dir/$TARGET/release/c220-firmware"
 
 # Size of the release firmware when this gate was written: 1,999,360 bytes built
 # with the pinned devshell, 2,002,796 with the distribution toolchain. The budget
@@ -58,6 +59,10 @@ check "cargo clippy" cargo clippy --workspace --all-targets -- -D warnings
 check "cargo clippy (engine, $TARGET hardware)" cargo clippy -p c220-media-engine \
     --target "$TARGET" --release --lib --bins --examples --features hardware -- -D warnings
 
+# Compile the ARM-only test paths too, without linking vendor libraries.
+check "cargo check (engine, $TARGET hardware tests)" cargo check -p c220-media-engine \
+    --target "$TARGET" --release --tests --features hardware
+
 step "shell scripts"
 # The camera scripts run under BusyBox ash and are the recovery path, so they are
 # checked as POSIX sh. Excluded on purpose: SC1007 is the `CDPATH= cd` idiom,
@@ -73,7 +78,11 @@ fi
 
 step "dependencies"
 if command -v cargo-deny >/dev/null 2>&1; then
-    check "cargo deny" cargo deny --log-level error check
+    if [ "${CARGO_NET_OFFLINE:-}" = true ]; then
+        check "cargo deny (cached advisories)" cargo deny --log-level error --frozen check
+    else
+        check "cargo deny" cargo deny --log-level error check
+    fi
 else
     printf 'cargo deny: FAILED (not installed; nix develop provides it)\n'
     failed=$((failed + 1))
@@ -81,6 +90,7 @@ fi
 
 step "tests"
 check "cargo test" cargo test --workspace
+check "updater and recovery simulations" python3 -B -m unittest discover -s native/tests
 
 step "release build for $TARGET"
 check "cargo build" cargo build --release -p c220-firmware --target "$TARGET"
@@ -92,7 +102,7 @@ step "size"
 # therefore reuses objects built by the other toolchain: the binary becomes a mix
 # of two compilers and the number below stops meaning anything. Record which
 # toolchain built here, and say so when it changes.
-stamp="target/.check-sysroot"
+stamp="$target_dir/.check-sysroot"
 sysroot=$(rustc --print sysroot)
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$sysroot" ]; then
     printf 'warning: a different toolchain built in this target directory last time\n'
@@ -100,7 +110,7 @@ if [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$sysroot" ]; then
     printf '  cargo cannot tell those apart, so this size may be a mix of both.\n'
     printf '  Build releases in one environment, or `cargo clean` before measuring.\n'
 fi
-mkdir -p target
+mkdir -p "$target_dir"
 printf '%s\n' "$sysroot" >"$stamp"
 
 if [ ! -f "$ARTIFACT" ]; then

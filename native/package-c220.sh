@@ -149,7 +149,7 @@ fi
     CC_armv7_unknown_linux_musleabihf="${CC_armv7_unknown_linux_musleabihf:-$REPO_ROOT/native/arm-cc.sh}" \
         cargo build --release --locked --target "$TARGET" -p c220-firmware
 )
-cp "$REPO_ROOT/target/$TARGET/release/c220-firmware" "$STAGE/c220-firmware"
+cp "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/$TARGET/release/c220-firmware" "$STAGE/c220-firmware"
 llvm-strip -s "$STAGE/c220-firmware"
 
 # The deployed companion is the Rust media engine; the legacy C builder remains

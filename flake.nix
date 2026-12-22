@@ -88,6 +88,7 @@
           cargo-deny # advisories, licences and sources; deny.toml
           shellcheck # the camera scripts, as POSIX sh
           socat # a stand-in media engine in the firmware tests
+          python3 # offline recovery and updater simulations
         ];
 
       pkgsFor =

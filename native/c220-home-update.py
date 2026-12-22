@@ -13,6 +13,7 @@ run separately so a person decides between them:
     flash    run the worker once, then compare the readback byte for byte
     reboot   one reboot, only after a verified readback
     verify   post-reboot flash, binaries, owner files, health, and close the shell
+    status   read-only camera checks; reconcile a changed boot locally if possible
 
 Every step refuses to continue on any mismatch, and none of them retries a
 write or a reboot. On a failure after `flash` has started: do not reboot and do
@@ -39,6 +40,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -84,8 +86,17 @@ IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
 class Shell:
     """The camera's telnet root shell, driven with markers the echo cannot fake."""
 
-    def __init__(self, host: str, port: int = 23, timeout: float = 5.0):
+    def __init__(self, host: str, port: int = 23, timeout: float = 5.0, *, readonly=False):
         self.socket = socket.create_connection((host, port), timeout=timeout)
+        try:
+            self._login()
+            if not readonly:
+                self.run("stty -echo 2>/dev/null; true", timeout=5)
+        except BaseException:
+            self.close()
+            raise
+
+    def _login(self) -> None:
         self.socket.settimeout(0.4)
         banner = self._read_until((b"login:", b"# ", b"$ "), time.time() + 8)
         if b"login:" in banner:
@@ -97,7 +108,24 @@ class Shell:
             after = self._read_until((b"# ", b"$ ", b"incorrect"), time.time() + 10)
             require(b"incorrect" not in after and (b"# " in after or b"$ " in after),
                     "the camera rejected the shell login")
-        self.run("stty -echo 2>/dev/null; true", timeout=5)
+
+    def reboot_once(self) -> None:
+        # Wait for the command's real exit status, then for the peer to close.
+        # Closing immediately after sendall can HUP the shell before it runs.
+        self.run("sync && reboot", timeout=15)
+        require(self.wait_closed(30), "old shell session did not close after reboot acknowledgement")
+
+    def wait_closed(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if not self.socket.recv(4096):
+                    return True
+            except socket.timeout:
+                continue
+            except ConnectionResetError:
+                return True
+        return False
 
     def _strip_telnet(self, data: bytes) -> bytes:
         """Refuse every option the server offers and drop negotiation bytes."""
@@ -235,15 +263,15 @@ class Work:
     def remote(self) -> str:
         return "/tmp/c220-update-" + self.root.name
 
-    def shell(self) -> Shell:
-        return Shell(self.camera)
+    def shell(self, *, readonly=False) -> Shell:
+        return Shell(self.camera, readonly=readonly)
 
     def request(self, endpoint: str, method: str = "GET") -> str:
         password = (self.root / "credentials/standalone_http_password").read_text().rstrip("\r\n")
         auth = (self.http_user + ":" + password).replace("\\", "\\\\").replace('"', '\\"')
         require("\n" not in auth and "\r" not in auth, "credential contains a newline")
         result = subprocess.run(
-            ["curl", "--silent", "--show-error", "--digest", "--config", "-",
+            ["curl", "--disable", "--silent", "--show-error", "--digest", "--config", "-",
              "--cacert", str(self.cert), "--resolve", f"{self.host}:8080:{self.camera}",
              "--noproxy", "*", "--connect-timeout", "5", "--max-time", "25", "-X", method,
              "--write-out", "\n%{http_code}", f"https://{self.host}:8080/{endpoint}"],
@@ -453,7 +481,26 @@ def checked_images(work: Work) -> dict:
     return meta
 
 
+def require_unlaunched(work: Work) -> None:
+    for name in ("flash-issued.json", "launch.log", "flash-verified.json", "reboot-issued.json"):
+        require(not work.path(name).exists(), "flash already attempted; use status, never relaunch")
+
+
+def issue_once(work: Work, name: str, boot: str) -> None:
+    # Persist intent before sending, even if the network or host dies mid-command.
+    with work.path(name).open("x") as receipt:
+        json.dump({"old_boot": boot, "issued": True}, receipt)
+        receipt.flush()
+        os.fsync(receipt.fileno())
+    directory = os.open(work.root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def step_stage(work: Work) -> None:
+    require_unlaunched(work)
     meta, backup = checked_images(work), checked_backup(work)
     remote = backup["remote"]
     q = work.shell()
@@ -499,6 +546,7 @@ def step_stage(work: Work) -> None:
 
 
 def step_flash(work: Work) -> None:
+    require_unlaunched(work)
     checked_images(work)
     backup = checked_backup(work)
     remote = backup["remote"]
@@ -509,6 +557,7 @@ def step_flash(work: Work) -> None:
         q.run(f"test ! -e {remote}/worker.lock")
         require(md5(work.path("worker.sh").read_bytes()) in q.run(f"md5sum {remote}/worker.sh"),
                 "the staged worker changed")
+        issue_once(work, "flash-issued.json", backup["boot"])
         result = q.run(f'(trap "" HUP; exec sh {remote}/worker.sh) </dev/null '
                        f'>{remote}/worker.log 2>&1 & echo WORKER_STARTED:$!')
         require("WORKER_STARTED:" in result, "worker did not start")
@@ -551,45 +600,117 @@ def step_flash(work: Work) -> None:
     raise StepFailed("worker timed out; do not reboot or relaunch; inspect its state")
 
 
-def step_reboot(work: Work) -> None:
+BOOT_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+
+
+def checked_flash(work: Work) -> tuple[dict, dict]:
     backup, verified = checked_backup(work), work.json("flash-verified.json")
+    require(BOOT_ID.fullmatch(backup["boot"]) and verified["byte_equal"] is True
+            and verified["tail_preserved"] is True and verified["owner_protected_preserved"] is True,
+            "the flash was not verified")
+    full = work.path("mtd6-home-after.bin").read_bytes()
+    require(len(full) == HOME_BYTES and sha256(full) == verified["home_sha256"]
+            and md5(full) == verified["home_md5"], "verified flash copy changed")
+    return backup, verified
+
+
+def check_receipt(work: Work, old: str) -> None:
+    receipt = work.json("reboot-issued.json")
+    require(receipt.get("issued") is True and receipt.get("old_boot") == old,
+            "reboot receipt does not match backup")
+
+
+def confirm_boot(work: Work, boot: str, old: str, health: dict) -> None:
+    check_receipt(work, old)
+    require(BOOT_ID.fullmatch(boot) and boot != old, "new boot not confirmed")
+    require(health.get("ready") is True, "not ready")
+    path = work.path("new-boot.txt")
+    if path.exists():
+        require(path.read_text().strip() == boot, "camera rebooted again")
+    else:
+        write_json(work.path("health-after.json"), health)
+        with path.open("x") as record:
+            record.write(boot + "\n")
+
+
+def step_status(work: Work) -> None:
+    """Never enable/disable maintenance, launch a worker or issue a reboot."""
+    backup = checked_backup(work)
+    old = backup["boot"]
+    print("Local evidence:", ", ".join(name for name in (
+        "flash-issued.json", "launch.log", "flash-verified.json", "reboot-issued.json",
+        "reboot-acknowledged.json", "new-boot.txt") if work.path(name).exists()) or "backup only")
+    if not port_open(work.camera, 23):
+        health = json.loads(work.request("healthz"))
+        print("Pinned HTTPS ready:", health.get("ready") is True)
+        raise StepFailed("maintenance closed; cannot confirm boot ID. No changes made; do not retry")
+    q = work.shell(readonly=True)
+    try:
+        boot = q.run("cat /proc/sys/kernel/random/boot_id")
+        require(BOOT_ID.fullmatch(boot), "invalid boot ID")
+        print("Current boot:", boot)
+        if boot == old:
+            state = q.run(f"cat {backup['remote']}/state")
+            print("Worker state:", state)
+            if state == "READBACK_VERIFIED_DO_NOT_REBOOT_YET":
+                checked_images(work)
+                image = work.path("readback.img").read_bytes()
+                before = work.path("mtd6-home-before.bin").read_bytes()
+                require(q.read_binary(f"{backup['remote']}/readback.img") == image
+                        and q.read_binary("/dev/mtd6") == image + before[len(image):],
+                        "readback mismatch; preserve recovery shell")
+                print("Image and tail match. Diagnostic only; not a flash approval.")
+            raise StepFailed("still on original boot; preserve recovery shell, do not relaunch or reboot")
+        _, verified = checked_flash(work)
+        require(verified["home_md5"] in q.run("md5sum /dev/mtd6"), "unexpected flash; preserve recovery")
+        health = json.loads(work.request("healthz"))
+        require(q.run("cat /proc/sys/kernel/random/boot_id") == boot, "boot changed during status")
+        confirm_boot(work, boot, old, health)
+        print("New boot confirmed locally. Run verify now to check acceptance and close maintenance.")
+    finally:
+        q.close()
+
+
+def step_reboot(work: Work) -> None:
+    require(not work.path("reboot-issued.json").exists() and not work.path("new-boot.txt").exists(),
+            "reboot already attempted; use status, never retry")
+    backup, verified = checked_flash(work)
     remote = backup["remote"]
-    require(verified["byte_equal"] and verified["tail_preserved"]
-            and verified["owner_protected_preserved"], "the flash was not verified")
     q = work.shell()
     try:
         require(q.run("cat /proc/sys/kernel/random/boot_id") == backup["boot"], "camera rebooted")
         require(verified["home_md5"] in q.run("md5sum /dev/mtd6"), "flash changed since verification")
         require(q.run(f"cat {remote}/state") == "READBACK_VERIFIED_DO_NOT_REBOOT_YET",
                 "worker state is not verified")
+        uptime = float(q.run("cat /proc/uptime").split()[0])
+        require(uptime > 0, "invalid old uptime")
+        issue_once(work, "reboot-issued.json", backup["boot"])
         q.run(f"mkdir {remote}/reboot.lock")
-        # A durable receipt: lost output must never be read as permission to retry.
-        with work.path("reboot-issued.json").open("x") as receipt:
-            json.dump({"old_boot": backup["boot"], "issued": True}, receipt)
-        q.socket.sendall(b"sync; reboot\n")
-        print("One reboot requested; it will not be retried.", flush=True)
+        started = time.monotonic()
+        print("One reboot requested; it will not be retried. On uncertainty use status.", flush=True)
+        q.reboot_once()
+        write_json(work.path("reboot-acknowledged.json"), {
+            "old_boot": backup["boot"], "acknowledged": True, "session_closed": True})
     finally:
         q.close()
     for _ in range(18):
         time.sleep(5)
         try:
             health = json.loads(work.request("healthz"))
+            if health.get("ready") is not True:
+                continue
+            current = json.loads(work.request("status")).get("stream", {}).get("uptime_sec")
         except (StepFailed, ValueError) as error:
             print("waiting for the camera:", error, flush=True)
             continue
-        if health.get("ready") is not True:
-            continue
-        write_json(work.path("health-after.json"), health)
-        work.path("maintenance-after.json").write_text(work.request("maintenance/enable", "POST"))
-        q = work.shell()
-        try:
-            boot = q.run("cat /proc/sys/kernel/random/boot_id")
-            require(re.fullmatch(r"[0-9a-f-]{36}", boot) and boot != backup["boot"],
-                    "the camera did not reboot")
-            work.path("new-boot.txt").write_text(boot + "\n")
-        finally:
-            q.close()
-        print("PASS: camera returned with verified TLS and ready media.")
+        # A ready response alone is not proof of a reboot. Before the sole POST,
+        # require a fresh kernel uptime over pinned TLS and a closed old listener.
+        require(type(current) is int and 0 < current < uptime
+                and current <= time.monotonic() - started + 1, "no credible uptime reset; use status")
+        require(not port_open(work.camera, 23), "maintenance already open; use status")
+        with maintenance(work, enable=True) as q:
+            confirm_boot(work, q.run("cat /proc/sys/kernel/random/boot_id"), backup["boot"], health)
+        print("PASS: confirmed new boot with verified TLS. Run verify now to close maintenance.")
         return
     raise StepFailed("camera did not become ready in time; do not reflash or reboot again")
 
@@ -598,16 +719,74 @@ def port_open(host: str, port: int) -> bool:
     try:
         socket.create_connection((host, port), timeout=3).close()
         return True
-    except OSError:
+    except ConnectionRefusedError:
         return False
+    except OSError as error:
+        raise StepFailed(f"cannot verify port {port}: {error}") from error
 
 
-def step_verify(work: Work, relay_ssh: str | None, relay_pin: str | None) -> None:
-    meta = work.json("deployment.json")
-    boot = work.path("new-boot.txt").read_text().strip()
-    q = work.shell()
+def close_maintenance(work: Work, q: Shell | None) -> None:
+    # A dropped reply is normal when telnetd exits. Only explicit refusal proves closure.
+    # The verification connection itself may have died. If the listener is
+    # still open, allow one fresh connection solely for shutdown (never POST).
+    fresh = False
+    for _ in range(5):
+        try:
+            if q is None and not fresh:
+                time.sleep(1)
+                if not port_open(work.camera, 23):
+                    return
+                fresh = True
+                q = work.shell()
+            if q is not None:
+                q.socket.sendall(b"killall telnetd\n")
+                q.wait_closed(2)
+        except (OSError, StepFailed) as error:
+            print(f"Maintenance shutdown uncertain: {error}", file=sys.stderr)
+        finally:
+            if q is not None:
+                q.close()
+                q = None
+        time.sleep(1)
+        if not port_open(work.camera, 23):
+            return
+    raise StepFailed("maintenance port 23 still open; close it manually now")
+
+
+@contextmanager
+def maintenance(work: Work, *, enable: bool = False, expected_boot: str | None = None):
+    # Older firmware caches maintenance readiness until reboot. Only a successful reboot
+    # hands the open listener to verify. Never use this on the flash/recovery boot.
+    q = None
+    # Do not send killall to an unconfirmed host (e.g. a recycled DHCP
+    # lease), or to an old boot that might still need its recovery shell.
+    cleanup = enable
     try:
-        require(q.run("cat /proc/sys/kernel/random/boot_id") == boot, "camera rebooted again")
+        if enable:
+            response = work.request("maintenance/enable", "POST")
+            work.path("maintenance-after.json").write_text(response)
+        q = work.shell()
+        if not enable:
+            require(q.run("cat /proc/sys/kernel/random/boot_id") == expected_boot,
+                    "unexpected boot; check the camera address and maintenance listener manually")
+            cleanup = True
+        yield q
+        cleanup = not enable
+    finally:
+        if cleanup:
+            close_maintenance(work, q)
+        elif q is not None:
+            q.close()
+
+
+def step_verify(work: Work, relay_ssh: str | None, relay_pin: str | None,
+                relay_runtime: str = "docker", relay_address: str = "127.0.0.1:8558") -> None:
+    backup, _ = checked_flash(work)
+    check_receipt(work, backup["boot"])
+    boot = work.path("new-boot.txt").read_text().strip()
+    require(BOOT_ID.fullmatch(boot) and boot != backup["boot"], "new boot not confirmed; use status")
+    with maintenance(work, expected_boot=boot) as q:
+        meta = work.json("deployment.json")
         actual = q.read_binary("/dev/mtd6")
         require(actual == work.path("mtd6-home-after.bin").read_bytes(),
                 "flash after the reboot differs from the verified write")
@@ -638,12 +817,7 @@ def step_verify(work: Work, relay_ssh: str | None, relay_pin: str | None) -> Non
         print(f"PASS: flash, binaries, owner and protected files, one engine, no fatal "
               f"signals, amplifier off; PTZ at pan {position.get('pan')} tilt {position.get('tilt')}.")
         if relay_ssh:
-            check_relay(work, relay_ssh, relay_pin)
-        # Close the one-boot root shell only after every shell check.
-        q.socket.sendall(b"killall telnetd\n")
-    finally:
-        q.close()
-    time.sleep(1)
+            check_relay(work, relay_ssh, relay_pin, relay_runtime, relay_address)
     expected = {23: False, 554: False, 8080: True}
     expected[work.rtsps_port] = True
     ports = {port: port_open(work.camera, port) for port in expected}
@@ -653,19 +827,27 @@ def step_verify(work: Work, relay_ssh: str | None, relay_pin: str | None) -> Non
     print(f"PASS: maintenance closed, HTTPS and RTSPS ({work.rtsps_port}) open.")
 
 
-def check_relay(work: Work, host: str, pin: str | None) -> None:
+def check_relay(work: Work, host: str, pin: str | None, runtime: str = "docker",
+                address: str = "127.0.0.1:8558") -> None:
     """Decode 60 frames through the MediaMTX relay, the camera's one direct consumer."""
+    require(runtime in ("docker", "podman"), "unsupported relay runtime")
+    require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", host), "invalid SSH destination")
+    target = re.fullmatch(r"[a-zA-Z0-9_.-]+:([0-9]{1,5})", address)
+    require(target and 0 < int(target[1]) <= 65535, "expected relay host:port")
+    expected = (work.config["cert_sha256"] if pin is None else pin).replace(":", "").lower()
+    require(re.fullmatch(r"[0-9a-f]{64}", expected), "expected a SHA-256 relay pin")
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host]
-    container = json.loads(subprocess.run(ssh + ["docker inspect c220-rtsps-relay"],
-                                          capture_output=True, check=True, text=True).stdout)[0]
+    container = json.loads(subprocess.run(ssh + [f"{runtime} inspect c220-rtsps-relay"],
+                                          capture_output=True, check=True, text=True, timeout=20).stdout)[0]
     environment = dict(item.split("=", 1) for item in container["Config"]["Env"] if "=" in item)
     found = environment.get("MTX_PATHS_C220_SOURCEFINGERPRINT", "").replace(":", "").lower()
-    require(found == (pin or work.config["cert_sha256"]), "relay certificate pin not confirmed")
+    require(found == expected, "relay certificate pin not confirmed")
     require(environment.get("MTX_PATHS_C220_SOURCE", "").startswith("rtsps://"),
             "relay upstream is not RTSPS")
+    ffmpeg = "docker exec frigate /usr/lib/ffmpeg/7.0/bin/ffmpeg" if runtime == "docker" else "ffmpeg"
     decode = subprocess.run(
-        ssh + ["timeout 45 docker exec frigate /usr/lib/ffmpeg/7.0/bin/ffmpeg -hide_banner "
-               "-loglevel error -nostdin -rtsp_transport tcp -i rtsp://127.0.0.1:8558/c220 "
+        ssh + [f"timeout 45 {ffmpeg} -hide_banner "
+               f"-loglevel error -nostdin -rtsp_transport tcp -i rtsp://{address}/c220 "
                "-map 0:v:0 -an -frames:v 60 -progress pipe:1 -f null -"],
         capture_output=True, text=True, timeout=60)
     work.path("decode-progress.log").write_text(decode.stdout)
@@ -691,15 +873,23 @@ def main(argv: list[str]) -> int:
     steps.add_parser("backup", help="fresh verified backups")
     build = steps.add_parser("build", help="the new /home image")
     build.add_argument("--firmware", type=Path,
-                       default=REPO / f"target/{TARGET}/release/c220-firmware")
+                       default=Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target")
+                       / TARGET / "release/c220-firmware")
     build.add_argument("--engine", type=Path, help="also replace the media engine")
     steps.add_parser("stage", help="upload and preflight; changes nothing")
     steps.add_parser("flash", help="write once and verify the readback")
     steps.add_parser("reboot", help="one reboot after a verified readback")
+    steps.add_parser("status", help="read-only camera reconciliation; never enable maintenance or retry")
     verify = steps.add_parser("verify", help="post-reboot acceptance")
-    verify.add_argument("--relay-ssh", help="SSH host running the MediaMTX relay and Frigate")
+    verify.add_argument("--relay-ssh", help="SSH host running the MediaMTX relay")
     verify.add_argument("--relay-pin", help="expected relay pin, if not the camera certificate")
+    verify.add_argument("--relay-runtime", choices=("docker", "podman"), default="docker",
+                        help="Docker with Frigate ffmpeg, or Podman with native ffmpeg")
+    verify.add_argument("--relay-address", default="127.0.0.1:8558", help="relay host:port as seen by ffmpeg")
     args = parser.parse_args(argv)
+    if args.step == "verify" and not args.relay_ssh and (args.relay_pin is not None
+            or args.relay_runtime != "docker" or args.relay_address != "127.0.0.1:8558"):
+        parser.error("relay options require --relay-ssh")
     os.umask(0o077)
     try:
         if args.step == "init":
@@ -716,10 +906,14 @@ def main(argv: list[str]) -> int:
             step_flash(work)
         elif args.step == "reboot":
             step_reboot(work)
+        elif args.step == "status":
+            step_status(work)
         elif args.step == "verify":
-            step_verify(work, args.relay_ssh, args.relay_pin)
-    except StepFailed as error:
+            step_verify(work, args.relay_ssh, args.relay_pin, args.relay_runtime, args.relay_address)
+    except (StepFailed, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print("FAIL: " + str(error), file=sys.stderr)
+        if args.step in ("flash", "reboot"):
+            print("Do not retry, reflash or reboot. Use status for read-only checks.", file=sys.stderr)
         return 1
     return 0
 

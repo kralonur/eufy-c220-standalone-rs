@@ -56,11 +56,19 @@ re-raising; check those and `/tmp/c220-media-rockit.log` when diagnosing crashes
 
 ## Runtime policies
 
+- Firmware restarts a failed companion without restarting HTTPS, MQTT or PTZ
+  homing. It allows 60 seconds for the first accepted picture and 15 seconds
+  between pictures. Audio, metadata and rejected video do not renew the deadline.
+  Retries back off from one to 60 seconds; a minute of video resets the delay.
+  An incomplete or stalled command closes the socket after at most two seconds
+  of writing. The child must be reaped before another engine starts.
 - Capture queues copies without socket blocking. One writer uses vectored sends
   and a two-second monotonic deadline. Limits: six pending video/four other
   records and six MiB including in-flight wire cost. Overload resynchronizes at
   a keyframe, evicts audio and coalesces night state. Detach shuts down the old
-  socket, clears queues and advances session ownership.
+  socket, clears queues and advances session ownership. Attachment and queue
+  overflow request an encoder keyframe. After a source restart the firmware
+  clears cached parameters and readers wait for a new decodable keyframe.
 - Firmware payload allocations share a separate six-MiB backing-capacity budget;
   slices retain their allocation's permit. History holds 64 video/256 audio
   records. These are policies, **not total RSS or throughput guarantees**.
@@ -72,7 +80,8 @@ re-raising; check those and `/tmp/c220-media-rockit.log` when diagnosing crashes
   software-based. Do not claim host packetization speedups as ARM FPS gains.
 - SmartIR keeps factory tuning, five-sample confirmation at 1 Hz and a ten-sample
   settle window. Explicit day/night commands override detection.
-- Microphone is opt-in PCMA 8 kHz (160 bytes/20 ms). Speaker accepts PCM16 16 kHz
+- Microphone is opt-in PCMA 8 kHz. Fallback timestamps follow sample counts
+  (160 bytes = 20 ms; 320 bytes = 40 ms). Speaker accepts PCM16 16 kHz
   or AAC, volume 0–100. Talkback needs real-time delivery through a persistent
   connection; slow per-chunk TLS/Digest requests cause audible gaps.
 

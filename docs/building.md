@@ -10,7 +10,8 @@ nix develop
 The pinned shell supplies Rust/ARM target, unwrapped Clang/LLVM, QEMU and
 SquashFS tools. Without Nix, install Rust with target
 `armv7-unknown-linux-musleabihf`, ARM-capable Clang, `mksquashfs`/`unsquashfs`,
-OpenSSL and the Cargo size tools used by `native/check.sh`.
+OpenSSL, Python 3, ShellCheck, cargo-deny and the Cargo size tools used by
+`native/check.sh`.
 
 Keep `.cargo/config.toml` and native linker/compiler wrappers. Build in one
 environment: mixing distribution and Nix compilers in a shared `target/` can reuse
@@ -18,8 +19,12 @@ incompatible objects even when version strings match. The wrappers explicitly
 set ARM-compatible hardening flags; the shell omits `rust-src` to avoid embedding
 local toolchain paths in panic locations.
 
-`native/check.sh` runs fmt, strict Clippy, tests, ARM firmware build and size gate.
-It does not exercise hardware. Firmware-only build:
+`native/check.sh` runs fmt, strict Clippy (including ARM hardware), ARM test
+compilation, ShellCheck, cargo-deny, workspace tests, isolated updater/recovery
+simulations and the ARM firmware build and size gate. With dependencies and
+advisories already cached, use `CARGO_NET_OFFLINE=true ./native/check.sh`.
+An offline audit only covers cached advisories. The gate does not exercise
+hardware. Firmware-only build:
 
 ```sh
 cargo build --release --locked --target armv7-unknown-linux-musleabihf -p c220-firmware

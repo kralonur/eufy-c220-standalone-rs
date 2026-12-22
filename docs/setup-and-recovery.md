@@ -122,9 +122,11 @@ sacrificial block. Inspect `dd` errors too. Read through the character device
 the shell and use your recovery plan. Never write directly to `/dev/mtd6` without
 an erase procedure: NOR programming cannot set cleared bits back to 1.
 
-After a match, reboot. Without security config, video/HTTPS stay closed but
-recovery opens root Telnet. It keeps a stored Wi-Fi profile if one exists;
-otherwise it joins the rescue network. Keep setup isolated.
+After a match, reboot on an isolated network. Without security config, video
+and HTTPS stay closed. The current recovery scripts keep a stored owner Wi-Fi
+profile **without opening Telnet**. With no profile they request the rescue
+network; Telnet starts only after the rescue association and an IPv4 address.
+Older scripts may expose root Telnet on the owner network.
 
 ## 5. Provision
 
@@ -142,7 +144,8 @@ HOST_NAME=c220
 ```
 
 Use 2.4 GHz WPA/WPA2-Personal. `MODE=WPA` and `RTSPS_PORT=322` are defaults;
-`HOST_NAME` and `NTP_HOST` are optional. Without an explicit name, the camera uses
+`HOST_NAME` and `NTP_HOST` are optional. LAN time sync retries after an outage
+with intervals up to five minutes. Without an explicit name, the camera uses
 `camera-<board-identity>.local`. Reserve DHCP or use the name in your certificate.
 
 Insert **before power-on**, wait about 30 seconds and find the camera through
@@ -156,7 +159,7 @@ reapply on later boots. Docker/VLAN clients may need explicit DNS or hosts entri
 | `provision.txt` | Both credential pairs, optional network, name, port and LAN time server. Replaces security config; include optional settings you want to retain. |
 | `wifi.txt` | Network only: `SSID`, `PSK`, optional `MODE`. Preserves logins. If both files exist, its network settings win. |
 | `cert.pem` + `key.pem` | Imported only while applying a valid full `provision.txt`; certificate-only cards are not imported. |
-| `maintenance.txt` | Presence opens root Telnet for this boot. |
+| `maintenance.txt` | Explicitly opens root Telnet for this boot, **even on the owner network**. Ignored if provisioning fails. |
 
 One `KEY=value` per line. First occurrence wins; surrounding spaces and enclosing
 double quotes are stripped. Usernames: 1–32 of `A-Z a-z 0-9 . _ @ -`.
@@ -167,9 +170,18 @@ except 23 (maintenance) and 8080 (HTTPS).
 `.local` is stripped. `NTP_HOST`: at most 64 of `A-Z a-z 0-9 . : -`.
 
 Files are parsed, never executed, on a read-only `nosuid,nodev,noexec` mount.
-Provisioning is **not transactional**: credential/config writes can precede a
-network validation or I/O failure. Read `/tmp/c220-recovery.log` and verify both
-network and authentication. Templates are in `docs/recovery-card/`.
+The current scripts snapshot the card into RAM with a 10-second read deadline.
+Each text file is limited to 8 KiB, the certificate to 64 KiB and the key to
+16 KiB. Both text files must validate, even if `wifi.txt` overrides the network.
+The firmware checks any supplied TLS pair before the scripts replace live files.
+This checks key compatibility, not hostname or client trust.
+
+The scripts save rollback copies in NVRAM before installing changes. On the next
+boot, an interrupted reset takes priority over rolling back provisioning. That
+boot skips the card; if recovery cannot finish, startup blocks networking and
+services. Check `/tmp/c220-recovery.log` and verify both authentication and Wi-Fi.
+These changes require the matching firmware **and** recovery scripts; a binary-only
+update leaves the previous card behavior in place. Templates: `docs/recovery-card/`.
 
 ### Certificate and connection
 
@@ -208,7 +220,9 @@ curl --cacert c220.pem --digest -u admin https://<camera>:8080/status
 ```
 
 `/healthz` is public; the second command prompts for the HTTP password. Expect
-ready health and a working video stream. Do not disable verification to fix a
+HTTP 503 until the current media engine delivers an accepted video picture,
+then HTTP 200. Check `stream.restarts` in `/status` for companion restarts since
+firmware startup. Verify actual playback too. Do not disable verification to fix a
 hostname/CA error. Passwords in stream URLs must be URL-encoded and kept out of logs.
 
 ### NVR, MQTT and controls
@@ -234,15 +248,27 @@ MQTT config lives at `/home/nvram/system/standalone_mqtt.conf`. Set
 `STANDALONE_MQTT_HOST`, an absolute `STANDALONE_MQTT_CA_FILE` path and, if needed,
 paired `STANDALONE_MQTT_USERNAME` / `STANDALONE_MQTT_PASSWORD_FILE`. TLS is verified,
 default port **8883**, with no plaintext fallback. Migrate old port-1883 setups
-before updating. `STANDALONE_MQTT_DISCOVERY=1` opts into Home Assistant discovery.
+before updating. Use root-owned mode 600 for the config and password file.
+`STANDALONE_MQTT_DISCOVERY=1` opts into Home Assistant discovery.
+
+Give each camera a distinct hostname and `STANDALONE_MQTT_TOPIC_PREFIX`
+(default `eufy_c220`). Prefixes may have multiple nonempty levels, e.g.
+`cameras/door`. Discovery encodes the node as one level without changing command
+topics or unique IDs. Under your prefix, publish **non-retained** `left`, `right`,
+`up` or `down` to `ptz/set` for a 30° step or `ptz/hold` for continuous motion.
+Send `stop` on release. A hold expires after 10 seconds or on session loss unless
+superseded. Use `night_mode/set` with `auto`, `night` or `day`.
 
 HTTPS controls on **8080** use the HTTP Digest credentials:
-`GET /status`, `GET /ptz/position`, `POST /ptz/move`, `/ptz/stop`, `/ptz/center`,
+`GET /status`, `GET /ptz/position`, `POST /ptz/move`, `/ptz/rotate`, `/ptz/stop`, `/ptz/center`,
 `/night_mode`, `/talkback/*`, `/maintenance/enable`, `/reboot`.
-PTZ move body: `{"direction":"right","degrees":10,"speed":1}`; night mode:
+PTZ move body: `{"direction":"right","degrees":10,"speed":1}`. For continuous
+rotation omit `degrees` and use `/ptz/rotate`; send `/ptz/stop` on release
+(10-second safety timeout). Night mode:
 `{"mode":0}` (0 auto, 1 night, 2 day). Center sweeps both axes before parking;
 allow clear travel. The same left → right → up → down → center sweep now runs
-on every firmware startup, with status/stop available throughout. It uses driver
+on every firmware startup, **not** on media-only restarts. Status and stop remain
+available throughout. It uses driver
 positions; physical alignment still needs on-device verification.
 Microphone is off unless the root-owned mode-600 marker
 `/home/nvram/system/.standalone_audio_enable` exists at startup. Remove to disable;
@@ -323,10 +349,24 @@ open. Use only letters, digits, dots, underscores and hyphens in the work
 directory name. Keep the directory and backups intact throughout the update.
 It changes only the firmware (and the engine with `--engine`), **not the boot,
 Wi-Fi or recovery scripts**. To install those changes, review and package the
-full compatible tree instead. Never retry a write or reboot on a mismatch.
-The updater's docstring
-lists the steps; `--help` lists flags. It has been exercised against a simulated
-shell, not yet against a camera.
+full compatible tree instead. Check the IP against the current DHCP lease;
+use `--camera` to override an old address. The updater does not discover devices.
+
+- **Never retry a flash or reboot after an uncertain result.** The updater records
+  intent before sending each command. Do not delete receipts or create a fresh
+  directory to bypass them. Keep the recovery shell available after a failed write.
+- Run `native/c220-home-update.py --work DIR status` for read-only camera checks.
+  It can record new boot evidence locally but never starts maintenance, writes
+  flash or reboots. With port 23 closed, HTTPS health cannot prove a new boot ID.
+- After a confirmed reboot, run `verify` immediately: the updater leaves root
+  Telnet open for this handoff. Verification attempts to close it even if an
+  acceptance check fails. Independently confirm port 23 is closed.
+- Optional `verify --relay-ssh HOST` checks the configured MediaMTX upstream pin
+  and decodes 60 frames. It expects `c220-rtsps-relay` and Docker/Frigate by
+  default. Use `--relay-runtime podman` for host ffmpeg, and `--relay-address`
+  for a relay other than `127.0.0.1:8558` as seen by ffmpeg.
+
+The revised sequence has been simulated offline, not validated on hardware.
 Rehearse rescue/reset before leaving an unattended installation. There is no OTA
 upload route. Factory rollback is in the [flash reference](camera-internals.md#factory-rollback).
 

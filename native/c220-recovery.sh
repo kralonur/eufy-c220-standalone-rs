@@ -5,8 +5,8 @@
 # network. Physical access is slow and was the cause of two lockouts, so the
 # device keeps one narrow, card-based path that works with no network, no valid
 # configuration, and no running service. It deliberately does NOT look at
-# anything else on the card: no scripts are executed, nothing from NVRAM is
-# touched, and there are no vendor factory/SD script hooks.
+# anything else on the card: no scripts are executed, no NVRAM scripts are
+# sourced, and there are no vendor factory/SD script hooks.
 #
 # The card is read-only and the recognised files are data:
 #
@@ -28,10 +28,13 @@
 # cannot defend against, so the card slot is a credential - keep it somewhere
 # the camera's credentials deserve.
 set -u
+umask 077
+export LC_ALL=C
 
 # The mount point is overridable so the provisioning path can be exercised with a
 # directory of card files and no card slot, the same way the button script allows
 # its shared library to be replaced.
+card_directory=${SD_MOUNT:-}
 SD_MOUNT=${SD_MOUNT:-/tmp/sd}
 # A card may be a partitioned volume (mmcblk1p1) or a bare filesystem on the
 # whole device (mmcblk1), and the slot it lands on is not guaranteed, so every
@@ -50,11 +53,13 @@ CARD_MOUNT_RETRY_SECONDS=${CARD_MOUNT_RETRY_SECONDS:-4}
 # the kernel, and this hook runs before the services, so an unbounded mount
 # would stall the whole boot.
 CARD_MOUNT_TIMEOUT_SECONDS=${CARD_MOUNT_TIMEOUT_SECONDS:-10}
-WIFI_TXT="$SD_MOUNT/wifi.txt"
-PROVISION_TXT="$SD_MOUNT/provision.txt"
-MAINTENANCE_TXT="$SD_MOUNT/maintenance.txt"
-CARD_CERT="$SD_MOUNT/cert.pem"
-CARD_KEY="$SD_MOUNT/key.pem"
+CARD_READ_TIMEOUT_SECONDS=${CARD_READ_TIMEOUT_SECONDS:-10}
+work=/tmp/c220-card.$$
+PROVISION_TXT="$work/provision"
+WIFI_TXT="$work/wifi"
+MAINTENANCE_TXT="$work/maintenance"
+CARD_CERT="$work/cert"
+CARD_KEY="$work/key"
 PROFILE=/home/nvram/fs_config/wpa_supplicant.conf
 SYSTEM_DIR=/home/nvram/system
 SECURITY_CONFIG=$SYSTEM_DIR/standalone_auth.conf
@@ -63,6 +68,10 @@ HTTP_PASSWORD_FILE=$SYSTEM_DIR/standalone_http_password
 CERT_FILE=$SYSTEM_DIR/standalone_rtsp_cert.pem
 KEY_FILE=$SYSTEM_DIR/standalone_rtsp_key.pem
 LOG_FILE=/tmp/c220-recovery.log
+JOURNAL=$SYSTEM_DIR/.c220-provision
+PENDING=$SYSTEM_DIR/.c220-provision-pending
+RESET=$SYSTEM_DIR/.c220-reset-pending
+TARGETS="$RTSP_PASSWORD_FILE $HTTP_PASSWORD_FILE $KEY_FILE $CERT_FILE $PROFILE $SECURITY_CONFIG"
 
 # Bounds for values accepted from the card. They are generous for real use and
 # small enough that a malformed file cannot fill NVRAM or hide in a log line.
@@ -105,15 +114,51 @@ value_is_safe() {
     [ "$control_bytes" -eq 0 ]
 }
 
-# Replace an NVRAM file by writing a sibling and renaming it over the target. A
-# rename on one jffs2 filesystem is atomic, so a power cut leaves the old file or
-# the new one, never an empty or partial one. The content comes from stdin.
-replace_file() {
-    target=$1
-    # Otherwise mv can silently put the staging file inside a directory.
-    [ ! -d "$target" ] || return 1
-    (umask 077; cat >"$target.tmp") || { rm -f "$target.tmp"; return 1; }
-    mv -f "$target.tmp" "$target"
+# Snapshot regular files once. Check the advertised size as well as the bounded
+# copy so a short read cannot turn a damaged card into a valid prefix.
+snapshot() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    size=$(ls -ln "$1" | awk 'NR == 1 {print $5}')
+    [ "$size" -gt 0 ] && [ "$size" -le "$(($3 * 1024))" ] || return 1
+    dd if="$1" of="$2" bs=1024 count="$(($3 + 1))" 2>/dev/null || return 1
+    [ "$(wc -c <"$2")" -eq "$size" ] &&
+        [ "$(tr -d '\000' <"$2" | wc -c)" -eq "$size" ]
+}
+
+# Nothing live is changed until all new files and undo records are durable.
+# The marker lives outside the work directory: deleting stale work must never
+# lose a pending undo. Consumed backups are already restored on a retry.
+rollback() {
+    [ -d "$JOURNAL" ] || return 1
+    for dest in $TARGETS; do
+        base=${dest##*/}
+        if [ -f "$JOURNAL/$base.old" ]; then
+            [ ! -d "$dest" ] && mv -f "$JOURNAL/$base.old" "$dest" || return 1
+        elif [ -f "$JOURNAL/$base.absent" ]; then
+            rm -f "$dest" || return 1
+        fi
+    done
+    sync && rm -f "$PENDING" && sync
+}
+
+commit_card() {
+    for dest in $TARGETS; do
+        base=${dest##*/}
+        [ -f "$JOURNAL/$base" ] || continue
+        [ ! -L "$dest" ] || return 1
+        if [ -e "$dest" ]; then
+            [ -f "$dest" ] && cp -p "$dest" "$JOURNAL/$base.old" || return 1
+        else
+            touch "$JOURNAL/$base.absent" || return 1
+        fi
+    done
+    sync && touch "$PENDING" && sync || return 1
+    for dest in $TARGETS; do
+        staged=$JOURNAL/${dest##*/}
+        [ -f "$staged" ] || continue
+        mv -f "$staged" "$dest" || return 1
+    done
+    sync && rm -f "$PENDING" && sync
 }
 
 write_profile() {
@@ -141,7 +186,7 @@ write_profile() {
         esac
         echo 'scan_ssid=1'
         echo '}'
-    } | replace_file "$PROFILE" || return 1
+    } | cat >"$JOURNAL/${PROFILE##*/}" || return 1
     return 0
 }
 
@@ -174,7 +219,7 @@ apply_network() {
     fi
 
     if write_profile "$mode" "$ssid" "$psk"; then
-        log_message "$label applied: SSID=$ssid MODE=$mode"
+        log_message "$label staged: SSID=$ssid MODE=$mode"
     else
         log_message "$label could not be written to $PROFILE"
         return 1
@@ -213,7 +258,8 @@ username_is_valid() {
 # A password is written to a file the firmware reads, never to the sourced config,
 # so it only has to survive being one line of text.
 secret_is_valid() {
-    [ -n "$1" ] || return 1
+    # The firmware trims the password file, including quoted spaces.
+    case "$1" in *[![:space:]]*) ;; *) return 1 ;; esac
     [ "${#1}" -le "$MAX_SECRET_LENGTH" ] || return 1
     value_is_safe "$1"
 }
@@ -252,36 +298,18 @@ host_label_is_valid() {
 }
 
 write_secret() {
-    path=$1
-    value=$2
-    mkdir -p "$SYSTEM_DIR" || return 1
-    # Created with restrictive permissions from the first byte rather than
-    # narrowed afterwards, so the password is never briefly world readable.
-    printf '%s\n' "$value" | replace_file "$path" || return 1
-    chmod 600 "$path" || return 1
-    return 0
+    printf '%s\n' "$2" | cat >"$JOURNAL/${1##*/}"
 }
 
-# Install a certificate pair supplied on the card. The firmware generates a
-# self-signed pair when none is installed, so this is only for an owner who wants
-# their own certificate authority.
+# Use the same TLS loader as startup, including DER and key matching.
 install_card_certificate() {
-    if [ -f "$CARD_CERT" ] && [ -f "$CARD_KEY" ]; then
-        if [ ! -s "$CARD_CERT" ] || [ ! -s "$CARD_KEY" ]; then
-            log_message "empty card certificate or key; neither installed"
-            return 1
-        fi
-        replace_file "$KEY_FILE" <"$CARD_KEY" || { log_message "card key could not be installed"; return 1; }
-        chmod 600 "$KEY_FILE" || return 1
-        replace_file "$CERT_FILE" <"$CARD_CERT" || { log_message "card certificate could not be installed"; return 1; }
-        chmod 644 "$CERT_FILE" || return 1
-        log_message "card certificate installed from cert.pem and key.pem"
-        return 0
+    if [ -f "$CARD_CERT" ]; then
+        cert=$JOURNAL/${CERT_FILE##*/}
+        private_key=$JOURNAL/${KEY_FILE##*/}
+        cp "$CARD_CERT" "$cert" && cp "$CARD_KEY" "$private_key" &&
+            chmod 600 "$private_key" && chmod 644 "$cert" &&
+            /home/c220-firmware --check-tls "$cert" "$private_key" || return 1
     fi
-    if [ -f "$CARD_CERT" ] || [ -f "$CARD_KEY" ]; then
-        log_message "card has only one of cert.pem and key.pem; both are required, so neither was installed"
-    fi
-    return 0
 }
 
 # Provision the camera from the card: network, credentials and optionally a
@@ -342,44 +370,73 @@ apply_provision_file() {
         if [ -n "$host_name" ]; then
             printf 'STANDALONE_HOST_NAME=%s\n' "$host_name"
         fi
-    } | replace_file "$SECURITY_CONFIG"; then
+    } | cat >"$JOURNAL/${SECURITY_CONFIG##*/}"; then
         log_message "provision.txt rejected: $SECURITY_CONFIG could not be written"
         return 1
     fi
-    chmod 600 "$SECURITY_CONFIG" || return 1
-
-    # Passwords are deliberately not logged, not even in part.
-    log_message "security config written: RTSP_USER=$rtsp_user HTTP_USER=$http_user RTSPS_PORT=$rtsps_port${host_name:+ HOST_NAME=$host_name}"
-
-    if [ -n "$(value_of SSID "$PROVISION_TXT")" ]; then
+    if grep -Eq '^[[:space:]]*(SSID|PSK|MODE)[[:space:]]*=' "$PROVISION_TXT"; then
         apply_network_file "provision.txt" "$PROVISION_TXT" || return 1
     fi
-    log_message "provision.txt applied"
     return 0
 }
 
-mkdir -p "$SD_MOUNT"
+# Only this worker touches the mounted files. It can write to the private
+# RAM directory, never to NVRAM, even if a blocked read finishes after timeout.
+read_card() {
+    if [ -e "$SD_MOUNT/provision.txt" ] || [ -L "$SD_MOUNT/provision.txt" ]; then
+        snapshot "$SD_MOUNT/provision.txt" "$PROVISION_TXT" 8 || return 1
+        if [ -e "$SD_MOUNT/cert.pem" ] || [ -e "$SD_MOUNT/key.pem" ] ||
+            [ -L "$SD_MOUNT/cert.pem" ] || [ -L "$SD_MOUNT/key.pem" ]; then
+            snapshot "$SD_MOUNT/cert.pem" "$CARD_CERT" 64 &&
+                snapshot "$SD_MOUNT/key.pem" "$CARD_KEY" 16 || return 1
+        fi
+    fi
+    if [ -e "$SD_MOUNT/wifi.txt" ] || [ -L "$SD_MOUNT/wifi.txt" ]; then
+        snapshot "$SD_MOUNT/wifi.txt" "$WIFI_TXT" 8 || return 1
+    fi
+    if [ -f "$SD_MOUNT/maintenance.txt" ] && [ ! -L "$SD_MOUNT/maintenance.txt" ]; then
+        touch "$MAINTENANCE_TXT" || return 1
+    fi
+}
 
-# Mount one device, giving up after CARD_MOUNT_TIMEOUT_SECONDS. Done with a
-# background job and a deadline rather than `timeout`, which this BusyBox may not
-# ship. A mount stuck in the kernel cannot be killed, but the boot moves on.
-mount_with_deadline() {
-    mount -t vfat -o ro,nosuid,nodev,noexec "$1" "$SD_MOUNT" 2>>"$LOG_FILE" &
-    mount_pid=$!
+# A separate wifi.txt still wins, but neither file can commit on its own
+# when the other one fails validation.
+stage_card() {
+    if [ -f "$PROVISION_TXT" ]; then apply_provision_file || return 1; fi
+    if [ -f "$WIFI_TXT" ]; then apply_network_file wifi.txt "$WIFI_TXT" || return 1; fi
+}
+
+# Reset always wins over a pending provisioning rollback. The vendor boot
+# hook ignores our exit status; startup independently checks both markers.
+if [ -e "$RESET" ]; then
+    DRY_RUN=0 /home/script/c220-factory-reset.sh --resume || exit 1
+    card_ready=0
+elif [ -e "$PENDING" ]; then
+    rollback || exit 1
+    log_message 'interrupted provisioning rolled back'
+    card_ready=0
+else
+    card_ready=1
+fi
+rm -rf "$JOURNAL" || exit 1
+# BusyBox may lack timeout. Do not wait for a task stuck in kernel I/O.
+wait_for_card_job() {
+    job_pid=$1
+    deadline=$2
     # A healthy mount finishes in well under a second; look before the first
     # full-second wait so the common case does not pay for it.
     sleep 0.1 2>/dev/null || true
     waited=0
-    while kill -0 "$mount_pid" 2>/dev/null; do
-        if [ "$waited" -ge "$CARD_MOUNT_TIMEOUT_SECONDS" ]; then
-            kill "$mount_pid" 2>/dev/null
-            log_message "mount of $1 did not finish in ${CARD_MOUNT_TIMEOUT_SECONDS}s; continuing without the card"
+    while kill -0 "$job_pid" 2>/dev/null; do
+        if [ "$waited" -ge "$deadline" ]; then
+            kill "$job_pid" 2>/dev/null
+            log_message "$3 did not finish in ${deadline}s; continuing without the card"
             return 2
         fi
         sleep 1
         waited=$((waited + 1))
     done
-    wait "$mount_pid"
+    wait "$job_pid"
 }
 
 # Read-only, noexec, nosuid: the card supplies data and nothing else.
@@ -410,7 +467,8 @@ mount_card() {
     while :; do
         for device in $SD_DEVICES; do
             [ -b "$device" ] || continue
-            mount_with_deadline "$device"
+            mount -t vfat -o ro,nosuid,nodev,noexec "$device" "$SD_MOUNT" 2>>"$LOG_FILE" &
+            wait_for_card_job "$!" "$CARD_MOUNT_TIMEOUT_SECONDS" "mount of $device"
             case $? in
                 0)
                     log_message "card mounted read-only from $device"
@@ -429,20 +487,36 @@ mount_card() {
     done
 }
 
-card_ready=1
-if grep -qs " $SD_MOUNT " /proc/mounts; then
-    log_message "card already mounted at $SD_MOUNT"
-elif [ -f "$PROVISION_TXT" ] || [ -f "$WIFI_TXT" ] || [ -f "$MAINTENANCE_TXT" ]; then
-    # Files are already available at the mount point, which is how this script is
-    # exercised without a card slot. A boot with no card leaves this directory
-    # empty, so the mount below is still the normal path.
-    log_message "using the card files already present in $SD_MOUNT"
-else
-    # A timed-out kernel mount can finish after TERM. Do not probe that
-    # directory again this boot, even if files appear during fallback.
-    mount_card || card_ready=0
+if [ "$card_ready" = 0 ]; then
+    log_message 'recovered interrupted operation; skipping card this boot'
+elif [ -z "$card_directory" ] && ! grep -qs " $SD_MOUNT " /proc/mounts; then
+    # A timed-out kernel mount can finish after TERM. Never probe it again.
+    mkdir -p "$SD_MOUNT" && mount_card || card_ready=0
 fi
 
+if [ "$card_ready" = 1 ]; then
+    mkdir "$work" || exit 1
+    trap 'rm -rf "$work"' EXIT
+    read_card </dev/null >>"$LOG_FILE" 2>&1 &
+    if ! wait_for_card_job "$!" "$CARD_READ_TIMEOUT_SECONDS" "card read"; then
+        log_message 'card snapshot failed; ignoring all card requests'
+        card_ready=0
+    fi
+fi
+
+if [ "$card_ready" = 1 ] && { [ -f "$PROVISION_TXT" ] || [ -f "$WIFI_TXT" ]; }; then
+    if mkdir -p "$JOURNAL" && stage_card && commit_card; then
+        log_message 'card provisioning applied'
+    else
+        log_message 'card provisioning rejected or interrupted'
+        if [ -e "$PENDING" ]; then rollback || exit 1; fi
+        card_ready=0
+    fi
+    rm -rf "$JOURNAL" || exit 1
+fi
+
+# Only the explicit physical maintenance request may open a shell on a
+# stored network. Never honor it after a failed or interrupted transaction.
 if [ "$card_ready" = 1 ] && [ -f "$MAINTENANCE_TXT" ]; then
     if [ -x /usr/sbin/telnetd ]; then
         /usr/sbin/telnetd -p 23 -l /bin/sh &
@@ -452,34 +526,17 @@ if [ "$card_ready" = 1 ] && [ -f "$MAINTENANCE_TXT" ]; then
     fi
 fi
 
-# Provisioning runs first so a card that carries a full configuration applies it
-# before the firmware starts, and so the narrower wifi.txt below still wins when
-# someone uses one card for both.
-if [ "$card_ready" = 1 ] && [ -f "$PROVISION_TXT" ]; then
-    apply_provision_file || log_message "provision.txt incomplete; check credentials and network"
-fi
-
-if [ "$card_ready" = 1 ] && [ -f "$WIFI_TXT" ]; then
-    apply_network_file "wifi.txt" "$WIFI_TXT"
-fi
-
-# No security config means the firmware refuses to start any service, so the shell
-# is the only way in and this is the moment an owner has to provision the camera.
-# That is also exactly the state a factory reset leaves behind, so it is treated
-# as the unprovisioned state: without a stored profile the camera also joins the
-# rescue network, which is the out-of-the-box behaviour the vendor firmware had.
-if [ ! -r "$SECURITY_CONFIG" ]; then
-    if [ ! -s "$PROFILE" ]; then
-        if rescue_write_profile 1; then
+# Missing auth is not proof of a reset. On a fresh board (or one with a
+# legacy stored rescue profile), request the same runtime profile as the
+# button. Only the Wi-Fi loop can confirm association and start the shell.
+if [ ! -e "$SECURITY_CONFIG" ]; then
+    if [ ! -s "$PROFILE" ] || grep -qx 'id_str="c220-rescue"' "$PROFILE"; then
+        if rescue_write_profile 0; then
             log_message "unprovisioned: joining the rescue network $(rescue_ssid)"
         else
             log_message "unprovisioned: could not write the rescue profile"
         fi
     else
         log_message "unprovisioned: keeping the stored network, no security config yet"
-    fi
-    if [ -x /usr/sbin/telnetd ]; then
-        /usr/sbin/telnetd -p 23 -l /bin/sh >/dev/null 2>&1 &
-        log_message "unprovisioned: provisioning shell started on port 23"
     fi
 fi

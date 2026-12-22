@@ -18,6 +18,8 @@ set -u
 
 NV=/home/nvram/system
 DRY_RUN=${DRY_RUN:-0}
+RESET=$NV/.c220-reset-pending
+JOURNAL=$NV/.c220-provision
 
 # Everything this deployment provisioned. Glob-free and explicit so the list can
 # be reviewed, with the MQTT backups handled separately below.
@@ -62,6 +64,20 @@ remove_file() {
     fi
 }
 
+# Persist intent before removing even one file. Replaying a reset never
+# restores a previous owner's backups, even if provisioning was interrupted.
+if [ "$DRY_RUN" = 1 ]; then
+    printf '  %s (including provisioning backups)\n' "$JOURNAL"
+else
+    if [ "${1:-}" = --resume ]; then
+        [ -f "$RESET" ] || exit 1
+    else
+        mkdir -p "$NV" && touch "$RESET" && sync || exit 1
+    fi
+    rm -rf "$JOURNAL" || exit 1
+fi
+remove_file "$NV/.c220-provision-pending"
+
 # Recovery writes sibling .tmp files; the firmware stages TLS in hidden
 # siblings (listed explicitly above). Both can survive interrupted writes.
 for file in $PROVISIONED_FILES; do
@@ -71,14 +87,19 @@ done
 for file in "$NV"/standalone_mqtt.conf.bak-*; do
     remove_file "$file"
 done
-# A missing security config enables the provisioning shell on boot. Remove
-# it last, never before the old owner's network has been removed.
+# Keep auth until the old owner's network and opt-ins are durably gone.
+if [ "$DRY_RUN" != 1 ]; then sync || exit 1; fi
 remove_file "$NV/standalone_auth.conf.tmp"
 remove_file "$NV/standalone_auth.conf"
 [ "$DRY_RUN" = 1 ] && exit 0
 
-# Make sure the removals are on the flash before the reboot.
-sync
+# Leave the marker across reboot to fence off reconnects and repeat cleanup
+# after running services have stopped. Only early boot may finish the reset.
+sync || exit 1
+if [ "${1:-}" = --resume ]; then
+    rm -f "$RESET" && sync || exit 1
+    exit 0
+fi
 
 # The card recovery and the button watcher live in the read-only image, so they
 # survive this: a reset camera can still be provisioned from a card or by holding

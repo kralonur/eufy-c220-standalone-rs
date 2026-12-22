@@ -131,6 +131,17 @@ stop_media_processes() {
     fi
 }
 
+# The vendor boot hook runs startup even if early recovery exited with an
+# error. Never expose an incomplete credential/network generation.
+require_recovered_state() {
+    if [ -e /home/nvram/system/.c220-reset-pending ] ||
+        [ -e /home/nvram/system/.c220-provision-pending ]; then
+        log_message 'NVRAM recovery incomplete; refusing to start networking or services'
+        exit 1
+    fi
+}
+require_recovered_state
+
 # The network and the button come first: they are how a camera with a damaged
 # image is repaired, so nothing below - not even a missing binary - may stop them.
 # The vendor application that used to start the Wi-Fi supplicant is removed
@@ -186,6 +197,7 @@ fi
 # file for every supervisor iteration so an administrator can repair a bad
 # configuration and reboot/restart without rebuilding the SquashFS image.
 while :; do
+    require_recovered_state
     unset RTSP_USERNAME RTSP_PASSWORD_FILE HTTP_USERNAME HTTP_PASSWORD_FILE
     unset RTSP_PORT RTSPS_PORT RTSP_CERT_FILE RTSP_KEY_FILE API_TLS NTP_HOST
     unset STANDALONE_RTSP_USERNAME STANDALONE_RTSP_PASSWORD_FILE

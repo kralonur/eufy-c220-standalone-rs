@@ -99,6 +99,11 @@ active_profile=$PROFILE
 rescue_shell_started=0
 
 while :; do
+    if [ -e /home/nvram/system/.c220-reset-pending ] ||
+        [ -e /home/nvram/system/.c220-provision-pending ]; then
+        log_message 'NVRAM recovery pending; stopping Wi-Fi bootstrap'
+        exit 1
+    fi
     if ! wait_for_interface; then
         log_message "wlan0 missing after ${MODULE_WAIT_SECONDS}s; reloading the driver"
         (cd "$MODULE_DIR" && ./insmod_wifi.sh) >>"$LOG_FILE" 2>&1
@@ -109,6 +114,11 @@ while :; do
 
     if [ -s "$RESCUE_BOOT_PROFILE" ]; then
         source_profile=$RESCUE_BOOT_PROFILE
+    elif [ "$rescue_shell_started" = 1 ]; then
+        # telnetd outlives this loop. Never reconnect it to the owner LAN
+        # if a failed reset or manual cleanup removed the rescue profile.
+        log_message 'rescue profile removed; reboot required to leave rescue'
+        exit 1
     elif [ -s "$PROFILE" ]; then
         source_profile=$PROFILE
     else
